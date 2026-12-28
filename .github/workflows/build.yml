@@ -50,9 +50,9 @@ jobs:
         run: |
           make -C kext/Framebuffer SDK="$PWD/MacKernelSDK" BUILD_DIR="$PWD/build"
 
-      - name: Test Rust bridge, run C11 xf86drm + libdrm_amdgpu test, and build x86_64 artifacts
-        working-directory: userspace/metal-bundle
+      - name: Test Rust bridge, C11 libdrm shim, and Objective-C Metal bundle (native)
         run: |
+          cd userspace/metal-bundle
           cargo test
           cargo build --release --lib
           clang -std=c11 -Wall -Wextra -Werror \
@@ -62,10 +62,29 @@ jobs:
             -framework IOKit -framework CoreFoundation \
             -o /tmp/drm_shim_c_test
           /tmp/drm_shim_c_test
+          cd ../..
+          make -C userspace/metal-bundle/bundle \
+            ARCH="$(uname -m)" \
+            RUST_LIB="$PWD/userspace/metal-bundle/target/release/libamdmacgpu_metal_bridge.a" \
+            BUILD_DIR="$PWD/build/metal-bundle-native"
+          clang -fobjc-arc -Wall -Wextra -Werror \
+            tests/metal_bundle_objc_test.m \
+            -framework Foundation -framework Metal \
+            -o /tmp/metal_bundle_objc_test
+          /tmp/metal_bundle_objc_test "$PWD/build/metal-bundle-native/AMDMacGPUMetal.bundle"
+
+      - name: Cross-build x86_64 CLI, libdrm shim, and AMDMacGPUMetal.bundle
+        run: |
+          cd userspace/metal-bundle
           rustup target add x86_64-apple-darwin
           cargo build --release --target x86_64-apple-darwin --lib --bin amdgpu-probe
           file target/x86_64-apple-darwin/release/amdgpu-probe
           file target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib
+          cd ../..
+          make -C userspace/metal-bundle/bundle \
+            ARCH=x86_64 \
+            RUST_LIB="$PWD/userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.a" \
+            BUILD_DIR="$PWD/build/metal-bundle-x86_64"
 
       - name: Package Darwin libdrm_amdgpu shim & verify Mesa RADV build scaffold
         run: |
@@ -102,6 +121,12 @@ jobs:
         with:
           name: libdrm-amdgpu-darwin-x86_64
           path: build/libdrm-amdgpu-darwin
+
+      - name: Upload AMDMacGPUMetal.bundle & Interpose Hook Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AMDMacGPUMetal-bundle-x86_64
+          path: build/metal-bundle-x86_64
 
   shader-harness:
     runs-on: macos-15

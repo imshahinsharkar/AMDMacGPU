@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod drm_shim;
+pub mod metal_runtime;
 
 pub const IP_DISCOVERY_SIGNATURE: u32 = 0x2821_1407;
 pub const PM4_NOP_PACKET: u32 = 0xFFFF_1000;
@@ -394,7 +395,6 @@ mod iokit {
         conn: IoConnect,
     }
 
-    // IOKit Mach send rights are process-wide handles; synchronization is managed by callers.
     unsafe impl Send for GpuSession {}
     unsafe impl Sync for GpuSession {}
 

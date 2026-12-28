@@ -280,7 +280,15 @@ int main() {
 
         AMDGpuIhRingProgram prog {};
         assert(amdgpuBuildIhRingConfig(cfg, &prog) == kM6Ok);
-        assert(prog.ihBase == 0x01202000u && prog.ihBaseHi == 0x1u);
+        if (!(prog.ihBase == 0x01202000u && prog.ihBaseHi == 0x1u)) {
+            std::fprintf(stderr,
+                         "IH base mismatch: addr=0x%llx ihBase=0x%x ihBaseHi=0x%x rbCntlEnabled=0x%x\n",
+                         static_cast<unsigned long long>(cfg.ihRingPhysAddr),
+                         prog.ihBase,
+                         prog.ihBaseHi,
+                         prog.rbCntlEnabled);
+            return 1;
+        }
         assert(((prog.rbCntlEnabled >> 1) & 0x1Fu) == 14u);
 
         MockGpuMmio mock {};

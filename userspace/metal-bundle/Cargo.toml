@@ -9,7 +9,7 @@ authors = ["Shahin Sharkar"]
 license = "MIT OR LGPL-3.0-or-later"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [[bin]]
 name = "amdgpu-probe"
@@ -24,7 +24,7 @@ required-features = ["air-translate"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Pinned release tag (requires Rust 1.98+); optional to keep amdgpu-probe fast & MIT-only
+# Pinned release tag (requires Rust 1.98+); optional to keep amdgpu-probe & drm shim MIT-only
 metal2vulkan = { git = "https://github.com/steelbrain/metal2vulkan", tag = "2026-12-21.be3f840", optional = true }
 metal2vulkan-runtime = { git = "https://github.com/steelbrain/metal2vulkan", tag = "2026-12-21.be3f840", optional = true }
 

@@ -44,13 +44,28 @@ jobs:
         run: |
           make -C kext/Framebuffer SDK="$PWD/MacKernelSDK" BUILD_DIR="$PWD/build"
 
-      - name: Test and build Rust userspace bridge & amdgpu-probe CLI (x86_64)
+      - name: Test Rust bridge, run C11 libdrm shim test, and build x86_64 artifacts
         working-directory: userspace/metal-bundle
         run: |
           cargo test
+          cargo build --release --lib
+          clang -std=c11 -Wall -Wextra -Werror ../../tests/drm_shim_c_test.c \
+            target/release/libamdmacgpu_metal_bridge.a \
+            -framework IOKit -framework CoreFoundation \
+            -o /tmp/drm_shim_c_test
+          /tmp/drm_shim_c_test
           rustup target add x86_64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin --bin amdgpu-probe
+          cargo build --release --target x86_64-apple-darwin --lib --bin amdgpu-probe
           file target/x86_64-apple-darwin/release/amdgpu-probe
+          file target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib
+
+      - name: Package Darwin libdrm_amdgpu winsys shim (x86_64)
+        run: |
+          mkdir -p build/libdrm-amdgpu-darwin/lib build/libdrm-amdgpu-darwin/include
+          cp userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib build/libdrm-amdgpu-darwin/lib/
+          cp userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.a build/libdrm-amdgpu-darwin/lib/
+          cp userspace/metal-bundle/include/amdgpu_darwin_drm.h build/libdrm-amdgpu-darwin/include/
+          bash tools/gen_libdrm_pc.sh x86_64-apple-darwin build/libdrm-amdgpu-darwin/pkgconfig
 
       - name: Upload AMDGPUBringup.kext Artifact
         uses: actions/upload-artifact@v4
@@ -69,6 +84,12 @@ jobs:
         with:
           name: amdgpu-probe-macos-x86_64
           path: userspace/metal-bundle/target/x86_64-apple-darwin/release/amdgpu-probe
+
+      - name: Upload Darwin libdrm_amdgpu Shim Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libdrm-amdgpu-darwin-x86_64
+          path: build/libdrm-amdgpu-darwin
 
   shader-harness:
     runs-on: macos-15

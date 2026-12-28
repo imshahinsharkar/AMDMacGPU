@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod drm_shim;
+
 pub const IP_DISCOVERY_SIGNATURE: u32 = 0x2821_1407;
 pub const PM4_NOP_PACKET: u32 = 0xFFFF_1000;
 
@@ -392,6 +394,10 @@ mod iokit {
         conn: IoConnect,
     }
 
+    // IOKit Mach send rights are process-wide handles; synchronization is managed by callers.
+    unsafe impl Send for GpuSession {}
+    unsafe impl Sync for GpuSession {}
+
     pub struct MappedBo<'a> {
         session: &'a GpuSession,
         handle: u32,
@@ -419,14 +425,7 @@ mod iokit {
 
     impl Drop for MappedBo<'_> {
         fn drop(&mut self) {
-            unsafe {
-                let _ = IOConnectUnmapMemory64(
-                    self.session.conn,
-                    self.handle,
-                    mach_task_self_,
-                    self.addr,
-                );
-            }
+            let _ = self.session.unmap_bo_raw(self.handle, self.addr);
         }
     }
 
@@ -614,7 +613,7 @@ mod iokit {
             if kr != 0 { Err(kr) } else { Ok(()) }
         }
 
-        pub fn map_bo(&self, handle: u32) -> Result<MappedBo<'_>, KernReturn> {
+        pub fn map_bo_raw(&self, handle: u32) -> Result<(u64, usize), KernReturn> {
             let mut addr: u64 = 0;
             let mut size: u64 = 0;
             let kr = unsafe {
@@ -627,14 +626,23 @@ mod iokit {
                     K_IO_MAP_ANYWHERE,
                 )
             };
-            if kr != 0 {
-                return Err(kr);
-            }
+            if kr != 0 { Err(kr) } else { Ok((addr, size as usize)) }
+        }
+
+        pub fn unmap_bo_raw(&self, handle: u32, addr: u64) -> Result<(), KernReturn> {
+            let kr = unsafe {
+                IOConnectUnmapMemory64(self.conn, handle, mach_task_self_, addr)
+            };
+            if kr != 0 { Err(kr) } else { Ok(()) }
+        }
+
+        pub fn map_bo(&self, handle: u32) -> Result<MappedBo<'_>, KernReturn> {
+            let (addr, size) = self.map_bo_raw(handle)?;
             Ok(MappedBo {
                 session: self,
                 handle,
                 addr,
-                size: size as usize,
+                size,
             })
         }
 

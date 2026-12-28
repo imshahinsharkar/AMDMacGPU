@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Shahin Sharkar
+# SPDX-License-Identifier: MIT
+
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libdrm_amdgpu
+Description: Darwin libdrm_amdgpu winsys shim over AMDGPUBringupUserClient (IOKit)
+Version: 2.4.123
+Libs: -L${libdir} -lamdmacgpu_metal_bridge -framework IOKit -framework CoreFoundation
+Cflags: -I${includedir}

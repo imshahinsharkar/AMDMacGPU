@@ -66,4 +66,6 @@ struct AMDGpuInfoOut {
     uint32_t reserved;
 };
 
+static_assert(sizeof(AMDGpuInfoOut) == 72, "AMDGpuInfoOut ABI size mismatch");
+
 #endif // AMDGPU_DEVICE_TABLE_HPP

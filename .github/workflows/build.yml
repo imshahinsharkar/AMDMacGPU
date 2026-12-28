@@ -1,33 +1,11 @@
-name: Build AMDMacGPU
-
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Checkout MacKernelSDK
-        uses: actions/checkout@v4
-        with:
-          repository: acidanthera/MacKernelSDK
-          path: MacKernelSDK
-
-      - name: Build AMDGPUBringup.kext
-        run: |
-          make -C kext/Bringup SDK="$PWD/MacKernelSDK" BUILD_DIR="$PWD/build"
-
-      - name: Check Rust userspace bridge
+      - name: Test and build Rust userspace bridge & amdgpu-probe CLI
         working-directory: userspace/metal-bundle
-        run: cargo check
+        run: |
+          cargo test
+          cargo build --release --bin amdgpu-probe
 
-      - name: Upload Kext Artifact
+      - name: Upload amdgpu-probe CLI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AMDGPUBringup-kext
-          path: build/AMDGPUBringup.kext
+          name: amdgpu-probe-macos
+          path: userspace/metal-bundle/target/release/amdgpu-probe

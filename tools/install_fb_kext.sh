@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Shahin Sharkar
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+KEXT_SRC="${1:-build/AMDMacGPUFB.kext}"
+DEST="/Library/Extensions/AMDMacGPUFB.kext"
+
+if [[ "${1:-}" == "--uninstall" ]]; then
+    echo "Removing ${DEST}..."
+    sudo kextunload -b org.amdmacgpu.Framebuffer 2>/dev/null || true
+    sudo rm -rf "${DEST}"
+    echo "Done. Reboot or rebuild Auxiliary KC if previously staged."
+    exit 0
+fi
+
+if [[ ! -d "${KEXT_SRC}" ]]; then
+    echo "error: ${KEXT_SRC} not found. Build it first with:"
+    echo "  make -C kext/Framebuffer SDK=\"\$PWD/MacKernelSDK\" BUILD_DIR=\"\$PWD/build\""
+    exit 1
+fi
+
+echo "Installing ${KEXT_SRC} -> ${DEST} (decoupled from OpenCore Boot KC)..."
+sudo rm -rf "${DEST}"
+sudo cp -R "${KEXT_SRC}" "${DEST}"
+sudo chown -R root:wheel "${DEST}"
+sudo chmod -R 755 "${DEST}"
+sudo find "${DEST}" -type f -exec chmod 644 {} +
+sudo chmod 755 "${DEST}/Contents/MacOS/AMDMacGPUFB"
+
+echo ""
+echo "Installed cleanly. To test dynamically without rebuilding Aux KC (requires SIP disabled):"
+echo "  sudo kmutil load -p ${DEST}"
+echo "  ioreg -rn AMDMacGPUFB -l"
+echo ""
+echo "Ensure boot-args include: amdgpu_enable=1 amdgpu_stage=2 amdgpu_fb_enable=1"
+echo "Optional read-only DCN register probe: add amdgpu_fb_dcn_probe=1"

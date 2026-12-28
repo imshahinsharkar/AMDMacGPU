@@ -21,7 +21,7 @@ jobs:
           repository: acidanthera/MacKernelSDK
           path: MacKernelSDK
 
-      - name: Run C++ host unit tests (IP Discovery + SMN/FW + Allocator + PM4 Ring)
+      - name: Run C++ host unit tests (IP Discovery + SMN/FW + Allocator + PM4 Ring + DCN Probe)
         run: |
           clang++ -std=c++17 -Wall -Wextra -Werror tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
           /tmp/ip_discovery_test
@@ -31,10 +31,16 @@ jobs:
           /tmp/allocator_test
           clang++ -std=c++17 -Wall -Wextra -Werror tests/pm4_ring_test.cpp -o /tmp/pm4_ring_test
           /tmp/pm4_ring_test
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/dcn_probe_test.cpp -o /tmp/dcn_probe_test
+          /tmp/dcn_probe_test
 
-      - name: Build AMDGPUBringup.kext
+      - name: Build AMDGPUBringup.kext (Boot KC)
         run: |
           make -C kext/Bringup SDK="$PWD/MacKernelSDK" BUILD_DIR="$PWD/build"
+
+      - name: Build AMDMacGPUFB.kext (System/Aux KC IOFramebuffer)
+        run: |
+          make -C kext/Framebuffer SDK="$PWD/MacKernelSDK" BUILD_DIR="$PWD/build"
 
       - name: Test and build Rust userspace bridge & amdgpu-probe CLI (x86_64)
         working-directory: userspace/metal-bundle
@@ -44,11 +50,17 @@ jobs:
           cargo build --release --target x86_64-apple-darwin --bin amdgpu-probe
           file target/x86_64-apple-darwin/release/amdgpu-probe
 
-      - name: Upload Kext Artifact
+      - name: Upload AMDGPUBringup.kext Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AMDGPUBringup-kext
           path: build/AMDGPUBringup.kext
+
+      - name: Upload AMDMacGPUFB.kext Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AMDMacGPUFB-kext
+          path: build/AMDMacGPUFB.kext
 
       - name: Upload amdgpu-probe CLI Artifact
         uses: actions/upload-artifact@v4

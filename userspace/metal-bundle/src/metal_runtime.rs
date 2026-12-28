@@ -409,7 +409,7 @@ fn compile_air_compute_to_spirv(
     let lib = Library::parse(air_bytes).map_err(|e| format!("Library::parse error: {e:?}"))?;
     let fn_handle = lib
         .function(fn_name)
-        .ok_or_else(|| format!("compute function '{fn_name}' not found in metallib"))?;
+        .map_err(|e| format!("compute function '{fn_name}' not found in metallib: {e:?}"))?;
 
     let fn_desc = FunctionDescriptor::new(fn_handle);
     let pipe_desc = ComputePipelineDescriptor::new(StageSource::Function(fn_desc));
@@ -423,7 +423,7 @@ fn compile_air_compute_to_spirv(
     let spirv = compiled.stage.spirv;
     let entry_point = extract_spirv_compute_entry_point(&spirv)
         .unwrap_or_else(|| fn_name.to_string());
-    Ok((spirv, entry_point))
+    Ok((spirv.to_vec(), entry_point))
 }
 
 unsafe fn borrow_arc<T>(ptr: *mut T) -> Option<Arc<T>> {

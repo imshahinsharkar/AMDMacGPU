@@ -1,0 +1,18 @@
+[package]
+name = "amdmacgpu-metal-bridge"
+version = "0.1.0"
+edition = "2021"
+authors = ["Shahin Sharkar"]
+license = "MIT OR LGPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Pin to a verified revision once your local toolchain is locked (requires Rust 1.98+ for full runtime)
+metal2vulkan = { git = "https://github.com/steelbrain/metal2vulkan", optional = true }
+metal2vulkan-runtime = { git = "https://github.com/steelbrain/metal2vulkan", optional = true }
+
+[features]
+default = []
+vulkan-runtime = ["dep:metal2vulkan", "dep:metal2vulkan-runtime"]

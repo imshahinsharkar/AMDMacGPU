@@ -53,8 +53,11 @@ pub const AMDMACGPU_MTL_PSO_FLAG_VK_READY: u32 = 1 << 1;
 pub const AMDMACGPU_MTL_CMD_FLAG_PM4_SUBMITTED: u32 = 1 << 0;
 pub const AMDMACGPU_MTL_CMD_FLAG_VK_DISPATCHED: u32 = 1 << 1;
 
+#[cfg(not(feature = "air-translate"))]
 const METALLIB_MAGIC: &[u8; 4] = b"MTLB";
+#[cfg(not(feature = "air-translate"))]
 const LLVM_BITCODE_MAGIC: &[u8; 4] = b"BC\xC0\xDE";
+#[cfg(not(feature = "air-translate"))]
 const LLVM_WRAPPER_MAGIC: [u8; 4] = 0x0B17_C0DEu32.to_le_bytes();
 
 // Marker magic embedded in PM4 PACKET3_NOP payloads for Stage 5 bring-up inspection
@@ -1039,33 +1042,30 @@ pub extern "C" fn amdmacgpu_mtl_compute_pipeline_create(
     let Ok(fn_name) = func_arc.name.to_str() else {
         return std::ptr::null_mut();
     };
-
-    let mut pipeline_flags = 0u32;
-    let spirv: Vec<u32>;
-    let entry_point: String;
+    let name_hash = fnv1a_32(fn_name.as_bytes());
 
     #[cfg(feature = "air-translate")]
-    {
+    let (spirv, entry_point, pipeline_flags) = {
         match compile_air_compute_to_spirv(&func_arc.library.raw_bytes, fn_name) {
             Ok((spv, ep)) => {
-                spirv = spv;
-                entry_point = ep;
-                pipeline_flags |= AMDMACGPU_MTL_PSO_FLAG_SPIRV_COMPILED;
+                let mut flags = AMDMACGPU_MTL_PSO_FLAG_SPIRV_COMPILED;
                 if env_flag_enabled("AMDMACGPU_VK_DISPATCH") {
-                    pipeline_flags |= AMDMACGPU_MTL_PSO_FLAG_VK_READY;
+                    flags |= AMDMACGPU_MTL_PSO_FLAG_VK_READY;
                 }
+                (spv, ep, flags)
             }
             Err(_) => return std::ptr::null_mut(),
         }
-    }
+    };
 
     #[cfg(not(feature = "air-translate"))]
-    {
+    let (spirv, entry_point, pipeline_flags) = {
         let _ = &func_arc.library.raw_bytes;
-        spirv = Vec::new();
-        entry_point = fn_name.to_string();
+        let spirv = Vec::new();
+        let entry_point = fn_name.to_string();
         let _ = extract_spirv_compute_entry_point(&spirv);
-    }
+        (spirv, entry_point, 0u32)
+    };
 
     let info = AmdMacGpuMtlComputePipelineInfo {
         max_total_threads_per_threadgroup: 1024,
@@ -1082,7 +1082,7 @@ pub extern "C" fn amdmacgpu_mtl_compute_pipeline_create(
         info,
         spirv,
         entry_point,
-        name_hash: fnv1a_32(fn_name.as_bytes()),
+        name_hash,
     });
     Arc::into_raw(pso) as *mut AmdMacGpuMtlComputePipeline
 }

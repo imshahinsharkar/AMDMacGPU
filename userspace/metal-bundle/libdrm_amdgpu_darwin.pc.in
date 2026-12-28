@@ -8,6 +8,7 @@ includedir=@INCLUDEDIR@
 
 Name: libdrm_amdgpu
 Description: Darwin libdrm_amdgpu winsys shim over AMDGPUBringupUserClient (IOKit)
-Version: 2.4.123
+Version: 2.4.133
+Requires: libdrm
 Libs: -L${libdir} -lamdmacgpu_metal_bridge -framework IOKit -framework CoreFoundation
-Cflags: -I${includedir}
+Cflags: -I${includedir} -I${includedir}/libdrm -DLIBDRM_DARWIN_SHIM=1

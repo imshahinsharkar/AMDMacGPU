@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Shahin Sharkar
 // SPDX-License-Identifier: MIT
 
-//! Darwin `libdrm_amdgpu`-compatible winsys transport shim for Mesa RADV.
-//! Translates standard `amdgpu_*` C ABI calls into `AMDGPUBringupUserClient`
+//! Darwin `libdrm` + `libdrm_amdgpu`-compatible winsys transport shim for Mesa RADV.
+//! Translates standard `drm*` and `amdgpu_*` C ABI calls into `AMDGPUBringupUserClient`
 //! IOKit requests (or an in-memory mock transport for host/CI tests).
 
 use crate::{
@@ -16,14 +16,20 @@ use crate::{
 #[cfg(target_os = "macos")]
 use crate::GpuSession;
 use std::collections::HashMap;
-use std::ffi::{c_int, c_uint, c_void};
-use std::sync::{Arc, Mutex};
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // ============================================================================
-// Constants matching include/amdgpu_darwin_drm.h & platform <errno.h>
+// Constants matching include/amdgpu_darwin_drm.h, xf86drm.h & platform <errno.h>
 // ============================================================================
 
 pub const AMDGPU_DARWIN_MOCK_FD: c_int = -42;
+pub const AMDGPU_DARWIN_LIVE_FD: c_int = 1024;
+const AMDGPU_DARWIN_RENDER_NODE: &str = "/dev/dri/renderD128";
+
+const DRM_NODE_RENDER: usize = 2;
+const DRM_NODE_MAX: usize = 3;
+const DRM_BUS_PCI: c_int = 0;
 
 const ENOENT: c_int = 2;
 const EIO: c_int = 5;
@@ -77,8 +83,79 @@ const MAX_SINGLE_BO_BYTES: u64 = 64 * 1024 * 1024;
 const VA_POOL_START: u64 = 0x0000_0002_0000_0000; // 8 GiB virtual pool base
 
 // ============================================================================
-// C ABI Structs (exact layout match with include/amdgpu_darwin_drm.h)
+// C ABI Structs (exact layout match with xf86drm.h & amdgpu_darwin_drm.h)
 // ============================================================================
+
+#[repr(C)]
+pub struct DrmVersion {
+    pub version_major: c_int,
+    pub version_minor: c_int,
+    pub version_patchlevel: c_int,
+    pub name_len: c_int,
+    pub name: *mut c_char,
+    pub date_len: c_int,
+    pub date: *mut c_char,
+    pub desc_len: c_int,
+    pub desc: *mut c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DrmPciBusInfo {
+    pub domain: u16,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DrmPciDeviceInfo {
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub subvendor_id: u16,
+    pub subdevice_id: u16,
+    pub revision_id: u8,
+}
+
+#[repr(C)]
+pub struct DrmDevice {
+    pub nodes: *mut *mut c_char,
+    pub available_nodes: c_int,
+    pub bustype: c_int,
+    pub businfo_pci: *mut DrmPciBusInfo,
+    pub deviceinfo_pci: *mut DrmPciDeviceInfo,
+}
+
+struct OwnedDrmVersion {
+    _name: CString,
+    _date: CString,
+    _desc: CString,
+    _raw: Box<DrmVersion>,
+}
+
+// Raw pointers inside OwnedDrmVersion refer strictly to owned heap fields in the same struct.
+unsafe impl Send for OwnedDrmVersion {}
+
+struct OwnedDrmDevice {
+    _render_path: CString,
+    _nodes: Box<[*mut c_char; DRM_NODE_MAX]>,
+    _bus_info: Box<DrmPciBusInfo>,
+    _dev_info: Box<DrmPciDeviceInfo>,
+    _raw: Box<DrmDevice>,
+}
+
+unsafe impl Send for OwnedDrmDevice {}
+
+fn version_allocs() -> &'static Mutex<HashMap<usize, OwnedDrmVersion>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, OwnedDrmVersion>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn device_allocs() -> &'static Mutex<HashMap<usize, OwnedDrmDevice>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, OwnedDrmDevice>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -428,14 +505,14 @@ impl MockBackend {
             info,
             ip_summary,
             next_handle: 1,
-            next_gart_va: gart_base + 0x20000, // reserve ring + WB
+            next_gart_va: gart_base + 0x20000,
             next_vram_off: vram_arena_start,
             vram_arena_start,
             vram_arena_size,
             vram_used: 0,
             gart_base,
             gart_size,
-            gart_used: 0x11000, // 64 KiB ring + 4 KiB WB
+            gart_used: 0x11000,
             active_ptes: 17,
             wptr_dwords: 0,
             last_fence: 0,
@@ -515,7 +592,6 @@ impl WinsysTransport for MockBackend {
                 let addr = self.next_vram_off;
                 self.next_vram_off += aligned;
                 self.vram_used += aligned;
-                // Backing slice lets CI tests map BAR0-covered VRAM BOs too
                 let buf = vec![0u8; aligned as usize].into_boxed_slice();
                 let phys = self.info.bar0_phys + addr;
                 (addr, phys, flags | BO_FLAG_MAPPABLE, Some(buf))
@@ -732,6 +808,25 @@ fn hw_ids_for_drm_ip(ip_type: u32) -> &'static [u16] {
     }
 }
 
+fn mock_mode_env_enabled() -> bool {
+    std::env::var("AMDMACGPU_DARWIN_MOCK")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn probe_active_gpu_info_for_enum() -> Option<AMDGpuInfoOut> {
+    if mock_mode_env_enabled() {
+        return Some(MockBackend::new_navi32().info);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(info) = crate::query_gpu_info() {
+            return Some(info);
+        }
+    }
+    None
+}
+
 fn resolve_ib_address(inner: &DeviceInner, ib_mc_address: u64, ib_dwords: u32) -> Result<(u32, u32), c_int> {
     if ib_mc_address == 0 && ib_dwords == 0 {
         return Ok((0, 0));
@@ -742,7 +837,6 @@ fn resolve_ib_address(inner: &DeviceInner, ib_mc_address: u64, ib_dwords: u32) -
     let byte_len = u64::from(ib_dwords).checked_mul(4).ok_or(-EINVAL)?;
     let ib_end = ib_mc_address.checked_add(byte_len).ok_or(-EINVAL)?;
 
-    // 1. Check explicit VA aliases registered via amdgpu_bo_va_op(AMDGPU_VA_OP_MAP)
     for alias in &inner.va_aliases {
         let alias_end = alias.va_start.saturating_add(alias.size);
         if ib_mc_address >= alias.va_start && ib_end <= alias_end {
@@ -755,7 +849,6 @@ fn resolve_ib_address(inner: &DeviceInner, ib_mc_address: u64, ib_dwords: u32) -
         }
     }
 
-    // 2. Check native kernel-assigned flat GPU addresses
     for bo in inner.bo_registry.values() {
         let bo_end = bo.gpu_addr.saturating_add(bo.aligned_size);
         if ib_mc_address >= bo.gpu_addr && ib_end <= bo_end {
@@ -826,7 +919,168 @@ unsafe fn borrow_device(dev: *mut AmdgpuDevice) -> Option<Arc<AmdgpuDevice>> {
 }
 
 // ============================================================================
-// Exported C ABI Entry Points (libdrm_amdgpu compatible)
+// Exported xf86drm.h Compatibility Entry Points (for Mesa RADV enumeration)
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn drmDarwinOpenRenderNode(path: *const c_char) -> c_int {
+    if path.is_null() {
+        return -EINVAL;
+    }
+    let Ok(s) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+        return -EINVAL;
+    };
+    if s != AMDGPU_DARWIN_RENDER_NODE {
+        return -ENOENT;
+    }
+    if mock_mode_env_enabled() {
+        return AMDGPU_DARWIN_MOCK_FD;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if crate::query_gpu_info().is_ok() {
+            return AMDGPU_DARWIN_LIVE_FD;
+        }
+    }
+    -ENODEV
+}
+
+#[no_mangle]
+pub extern "C" fn drmDarwinCloseRenderNode(fd: c_int) -> c_int {
+    if fd == AMDGPU_DARWIN_LIVE_FD || fd == AMDGPU_DARWIN_MOCK_FD {
+        0
+    } else {
+        -EINVAL
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn drmGetVersion(fd: c_int) -> *mut DrmVersion {
+    if fd != AMDGPU_DARWIN_LIVE_FD && fd != AMDGPU_DARWIN_MOCK_FD && fd < 0 {
+        return std::ptr::null_mut();
+    }
+
+    let name = CString::new("amdgpu").unwrap();
+    let date = CString::new("20261228").unwrap();
+    let desc = CString::new("AMDMacGPU Darwin IOKit Winsys").unwrap();
+
+    let mut raw = Box::new(DrmVersion {
+        version_major: AMDGPU_DRM_MAJOR as c_int,
+        version_minor: AMDGPU_DRM_MINOR as c_int,
+        version_patchlevel: 0,
+        name_len: name.as_bytes().len() as c_int,
+        name: name.as_ptr() as *mut c_char,
+        date_len: date.as_bytes().len() as c_int,
+        date: date.as_ptr() as *mut c_char,
+        desc_len: desc.as_bytes().len() as c_int,
+        desc: desc.as_ptr() as *mut c_char,
+    });
+    let ptr: *mut DrmVersion = &mut *raw;
+
+    let owned = OwnedDrmVersion {
+        _name: name,
+        _date: date,
+        _desc: desc,
+        _raw: raw,
+    };
+    if let Ok(mut map) = version_allocs().lock() {
+        map.insert(ptr as usize, owned);
+    }
+    ptr
+}
+
+#[no_mangle]
+pub extern "C" fn drmFreeVersion(v: *mut DrmVersion) {
+    if v.is_null() {
+        return;
+    }
+    if let Ok(mut map) = version_allocs().lock() {
+        let _ = map.remove(&(v as usize));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn drmGetDevices2(
+    _flags: u32,
+    devices: *mut *mut DrmDevice,
+    max_devices: c_int,
+) -> c_int {
+    let Some(info) = probe_active_gpu_info_for_enum() else {
+        return 0;
+    };
+
+    if devices.is_null() || max_devices <= 0 {
+        return 1; // Querying count of available devices
+    }
+
+    let render_path = CString::new(AMDGPU_DARWIN_RENDER_NODE).unwrap();
+    let mut nodes = Box::new([std::ptr::null_mut(); DRM_NODE_MAX]);
+    nodes[DRM_NODE_RENDER] = render_path.as_ptr() as *mut c_char;
+
+    let mut bus_info = Box::new(DrmPciBusInfo {
+        domain: 0,
+        bus: 3,
+        dev: 0,
+        func: 0,
+    });
+    let mut dev_info = Box::new(DrmPciDeviceInfo {
+        vendor_id: info.vendor_id,
+        device_id: info.device_id,
+        subvendor_id: info.vendor_id,
+        subdevice_id: info.device_id,
+        revision_id: info.revision_id,
+    });
+
+    let mut raw = Box::new(DrmDevice {
+        nodes: nodes.as_mut_ptr(),
+        available_nodes: 1 << DRM_NODE_RENDER,
+        bustype: DRM_BUS_PCI,
+        businfo_pci: &mut *bus_info,
+        deviceinfo_pci: &mut *dev_info,
+    });
+    let ptr: *mut DrmDevice = &mut *raw;
+
+    let owned = OwnedDrmDevice {
+        _render_path: render_path,
+        _nodes: nodes,
+        _bus_info: bus_info,
+        _dev_info: dev_info,
+        _raw: raw,
+    };
+    if let Ok(mut map) = device_allocs().lock() {
+        map.insert(ptr as usize, owned);
+    }
+
+    unsafe {
+        *devices = ptr;
+    }
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn drmFreeDevices(devices: *mut *mut DrmDevice, count: c_int) {
+    if devices.is_null() || count <= 0 {
+        return;
+    }
+    if let Ok(mut map) = device_allocs().lock() {
+        for idx in 0..(count as usize) {
+            let ptr = unsafe { *devices.add(idx) };
+            if !ptr.is_null() {
+                let _ = map.remove(&(ptr as usize));
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn drmIoctl(_fd: c_int, _request: c_ulong, _arg: *mut c_void) -> c_int {
+    // Raw Linux DRM ioctls (syncobj, dma-buf export) are not yet emulated in M5A/M5B;
+    // RADV's primary winsys path uses libdrm_amdgpu calls below.
+    -ENOSYS
+}
+
+// ============================================================================
+// Exported libdrm_amdgpu C ABI Entry Points
 // ============================================================================
 
 #[no_mangle]
@@ -846,7 +1100,7 @@ pub extern "C" fn amdgpu_device_initialize(
     minor_version: *mut u32,
     device_handle: *mut *mut AmdgpuDevice,
 ) -> c_int {
-    if fd == AMDGPU_DARWIN_MOCK_FD {
+    if fd == AMDGPU_DARWIN_MOCK_FD || mock_mode_env_enabled() {
         return amdgpu_darwin_device_initialize_mock(major_version, minor_version, device_handle);
     }
 
@@ -899,7 +1153,7 @@ pub extern "C" fn amdgpu_query_gpu_info(
         out.ids_flags |= AMDGPU_IDS_FLAGS_FUSION;
     }
     out.num_hw_gfx_contexts = 8;
-    out.gpu_counter_freq = 100_000; // 100 MHz nominal GPU timer fallback
+    out.gpu_counter_freq = 100_000;
 
     unsafe {
         *info = out;
@@ -1090,7 +1344,6 @@ pub extern "C" fn amdgpu_bo_alloc(
         return -EINVAL;
     };
 
-    // Map libdrm domain bitmask -> kernel AMDGpuBoDomain (prefer GTT when both are set for CPU-visible safety)
     let kernel_domain = if (req.preferred_heap & AMDGPU_GEM_DOMAIN_GTT) != 0 {
         BO_DOMAIN_GART
     } else if (req.preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) != 0 {
@@ -1153,7 +1406,7 @@ pub extern "C" fn amdgpu_bo_alloc(
 #[no_mangle]
 pub extern "C" fn amdgpu_bo_free(buf_handle: *mut AmdgpuBo) -> c_int {
     if buf_handle.is_null() {
-        return 0; // libdrm allows freeing NULL cleanly
+        return 0;
     }
 
     let bo = unsafe { Box::from_raw(buf_handle) };
@@ -1639,7 +1892,7 @@ pub extern "C" fn amdgpu_cs_wait_fences(
 }
 
 // ============================================================================
-// Rust Unit Tests (ABI Layout + End-to-End Mock Winsys Flow)
+// Rust Unit Tests (ABI Layout + End-to-End Mock Winsys & xf86drm Flow)
 // ============================================================================
 
 #[cfg(test)]
@@ -1672,6 +1925,24 @@ mod tests {
 
         assert_eq!(size_of::<AmdgpuCsRequest>(), 80);
         assert_eq!(offset_of!(AmdgpuCsRequest, seq_no), 56);
+
+        assert_eq!(size_of::<DrmPciBusInfo>(), 6);
+        assert_eq!(size_of::<DrmPciDeviceInfo>(), 10);
+        assert_eq!(size_of::<DrmDevice>(), 32);
+    }
+
+    #[test]
+    fn xf86drm_version_and_ioctl_behave_cleanly() {
+        let ver = drmGetVersion(AMDGPU_DARWIN_MOCK_FD);
+        assert!(!ver.is_null());
+        unsafe {
+            assert_eq!((*ver).version_major, AMDGPU_DRM_MAJOR as c_int);
+            let name = CStr::from_ptr((*ver).name).to_str().unwrap();
+            assert_eq!(name, "amdgpu");
+        }
+        drmFreeVersion(ver);
+
+        assert_eq!(drmIoctl(AMDGPU_DARWIN_MOCK_FD, 0, std::ptr::null_mut()), -ENOSYS);
     }
 
     #[test]
@@ -1700,7 +1971,6 @@ mod tests {
         assert_eq!(gfx_ip.hw_ip_version_major, 11);
         assert_eq!(gfx_ip.available_rings, 1);
 
-        // Allocate GTT BO, map twice (refcount), write 4 PM4 NOPs, unmap twice
         let mut req = AmdgpuBoAllocRequest {
             alloc_size: 4096,
             phys_alignment: 4096,
@@ -1723,7 +1993,6 @@ mod tests {
         assert_eq!(amdgpu_bo_cpu_unmap(bo), 0);
         assert_eq!(amdgpu_bo_cpu_unmap(bo), 0);
 
-        // Allocate VA alias and bind BO to it
         let mut va_addr = 0u64;
         let mut va_handle: *mut AmdgpuVaRange = std::ptr::null_mut();
         assert_eq!(
@@ -1732,7 +2001,6 @@ mod tests {
         );
         assert_eq!(amdgpu_bo_va_op(bo, 0, 4096, va_addr, 0, AMDGPU_VA_OP_MAP), 0);
 
-        // Submit IB via VA alias
         let mut ctx: *mut AmdgpuContext = std::ptr::null_mut();
         assert_eq!(amdgpu_cs_ctx_create(dev, &mut ctx), 0);
 

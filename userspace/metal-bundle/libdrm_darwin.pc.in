@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Shahin Sharkar
+# SPDX-License-Identifier: MIT
+
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: libdrm
+Description: Darwin libdrm compatibility shim over AMDGPUBringupUserClient (IOKit)
+Version: 2.4.133
+Libs: -L${libdir} -lamdmacgpu_metal_bridge -framework IOKit -framework CoreFoundation
+Cflags: -I${includedir} -DLIBDRM_DARWIN_SHIM=1

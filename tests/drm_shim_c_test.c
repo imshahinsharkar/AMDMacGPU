@@ -7,9 +7,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include "../userspace/metal-bundle/include/amdgpu_darwin_drm.h"
+#include <xf86drm.h>
+#include <libdrm/amdgpu.h>
+#include <libdrm/amdgpu_drm.h>
 
 static void verify_c_abi_sizes(void) {
     assert(sizeof(struct amdgpu_gpu_info) == 416);
@@ -34,14 +37,42 @@ static void verify_c_abi_sizes(void) {
 
     assert(sizeof(struct amdgpu_cs_request) == 80);
     assert(offsetof(struct amdgpu_cs_request, seq_no) == 56);
+
+    assert(sizeof(drmPciBusInfo) == 6);
+    assert(sizeof(drmPciDeviceInfo) == 10);
+    assert(sizeof(drmDevice) == 32);
 }
 
 int main(void) {
     verify_c_abi_sizes();
 
+    /* 0. Verify xf86drm.h enumeration + virtual render node open (mock mode) */
+    setenv("AMDMACGPU_DARWIN_MOCK", "1", 1);
+
+    int dev_count = drmGetDevices2(0, NULL, 0);
+    assert(dev_count == 1);
+
+    drmDevicePtr devs[4] = { NULL };
+    assert(drmGetDevices2(DRM_DEVICE_GET_PCI_REVISION, devs, 4) == 1);
+    assert(devs[0] != NULL);
+    assert(devs[0]->bustype == DRM_BUS_PCI);
+    assert((devs[0]->available_nodes & (1 << DRM_NODE_RENDER)) != 0);
+    assert(devs[0]->deviceinfo.pci->vendor_id == 0x1002u);
+    assert(devs[0]->deviceinfo.pci->device_id == 0x747Eu);
+    assert(strcmp(devs[0]->nodes[DRM_NODE_RENDER], AMDGPU_DARWIN_RENDER_NODE) == 0);
+
+    int fd = drmDarwinOpenRenderNode(devs[0]->nodes[DRM_NODE_RENDER]);
+    assert(fd == AMDGPU_DARWIN_MOCK_FD);
+    drmFreeDevices(devs, 1);
+
+    drmVersionPtr ver = drmGetVersion(fd);
+    assert(ver != NULL);
+    assert(ver->version_major == 3 && strcmp(ver->name, "amdgpu") == 0);
+    drmFreeVersion(ver);
+
     uint32_t major = 0, minor = 0;
     amdgpu_device_handle dev = NULL;
-    assert(amdgpu_device_initialize(AMDGPU_DARWIN_MOCK_FD, &major, &minor, &dev) == 0);
+    assert(amdgpu_device_initialize(fd, &major, &minor, &dev) == 0);
     assert(major == 3 && minor >= 50 && dev != NULL);
 
     /* 1. Device, Memory & HW IP queries */
@@ -135,9 +166,9 @@ int main(void) {
 
     struct amdgpu_cs_ib_info ibs[2];
     memset(ibs, 0, sizeof(ibs));
-    ibs[0].ib_mc_address = flat_gpu_addr;      /* Direct flat GPU address */
+    ibs[0].ib_mc_address = flat_gpu_addr;
     ibs[0].size = 4;
-    ibs[1].ib_mc_address = va_addr + 16;       /* VA alias with 16-byte offset */
+    ibs[1].ib_mc_address = va_addr + 16;
     ibs[1].size = 4;
 
     struct amdgpu_cs_request cs_req;
@@ -180,7 +211,8 @@ int main(void) {
     assert(mem_after.gtt.heap_usage == mem_before.gtt.heap_usage);
 
     assert(amdgpu_device_deinitialize(dev) == 0);
+    assert(drmDarwinCloseRenderNode(fd) == 0);
 
-    printf("drm_shim_c_test: all C ABI & winsys assertions passed.\n");
+    printf("drm_shim_c_test: all xf86drm + libdrm_amdgpu C ABI assertions passed.\n");
     return 0;
 }

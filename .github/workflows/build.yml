@@ -7,6 +7,12 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_mesa_radv:
+        description: "Run full Mesa RADV (x86_64 Darwin) compilation job"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -44,12 +50,14 @@ jobs:
         run: |
           make -C kext/Framebuffer SDK="$PWD/MacKernelSDK" BUILD_DIR="$PWD/build"
 
-      - name: Test Rust bridge, run C11 libdrm shim test, and build x86_64 artifacts
+      - name: Test Rust bridge, run C11 xf86drm + libdrm_amdgpu test, and build x86_64 artifacts
         working-directory: userspace/metal-bundle
         run: |
           cargo test
           cargo build --release --lib
-          clang -std=c11 -Wall -Wextra -Werror ../../tests/drm_shim_c_test.c \
+          clang -std=c11 -Wall -Wextra -Werror \
+            -Iinclude \
+            ../../tests/drm_shim_c_test.c \
             target/release/libamdmacgpu_metal_bridge.a \
             -framework IOKit -framework CoreFoundation \
             -o /tmp/drm_shim_c_test
@@ -59,13 +67,17 @@ jobs:
           file target/x86_64-apple-darwin/release/amdgpu-probe
           file target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib
 
-      - name: Package Darwin libdrm_amdgpu winsys shim (x86_64)
+      - name: Package Darwin libdrm_amdgpu shim & verify Mesa RADV build scaffold
         run: |
-          mkdir -p build/libdrm-amdgpu-darwin/lib build/libdrm-amdgpu-darwin/include
+          mkdir -p build/libdrm-amdgpu-darwin/lib build/libdrm-amdgpu-darwin/include/libdrm
           cp userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib build/libdrm-amdgpu-darwin/lib/
           cp userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.a build/libdrm-amdgpu-darwin/lib/
           cp userspace/metal-bundle/include/amdgpu_darwin_drm.h build/libdrm-amdgpu-darwin/include/
+          cp userspace/metal-bundle/include/xf86drm.h build/libdrm-amdgpu-darwin/include/
+          cp userspace/metal-bundle/include/libdrm/amdgpu.h build/libdrm-amdgpu-darwin/include/libdrm/
+          cp userspace/metal-bundle/include/libdrm/amdgpu_drm.h build/libdrm-amdgpu-darwin/include/libdrm/
           bash tools/gen_libdrm_pc.sh x86_64-apple-darwin build/libdrm-amdgpu-darwin/pkgconfig
+          bash tools/build_radv_darwin.sh --check-only --skip-rust-build
 
       - name: Upload AMDGPUBringup.kext Artifact
         uses: actions/upload-artifact@v4
@@ -119,3 +131,25 @@ jobs:
           AMDMACGPU_REQUIRE_SPIRV_VAL: "1"
         run: |
           cargo test --features air-translate --test air_to_spirv -- --nocapture
+
+  mesa-radv-darwin:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_mesa_radv == true
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Meson, Ninja, pkg-config, and Python Mako/PyYAML
+        run: |
+          brew install meson ninja pkg-config bison flex
+          python3 -m pip install --break-system-packages mako pyyaml
+
+      - name: Build Mesa RADV (x86_64-apple-darwin)
+        run: |
+          bash tools/build_radv_darwin.sh
+
+      - name: Upload Mesa RADV Darwin Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-radv-darwin-x86_64
+          path: build/mesa-radv/install-x86_64

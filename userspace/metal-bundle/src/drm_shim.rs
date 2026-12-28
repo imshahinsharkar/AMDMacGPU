@@ -80,7 +80,7 @@ const AMDGPU_TIMEOUT_INFINITE: u64 = u64::MAX;
 
 const GPU_PAGE_SIZE: u64 = 4096;
 const MAX_SINGLE_BO_BYTES: u64 = 64 * 1024 * 1024;
-const VA_POOL_START: u64 = 0x0000_0002_0000_0000; // 8 GiB virtual pool base
+const VA_POOL_START: u64 = 0x0000_0002_0000_0000;
 
 // ============================================================================
 // C ABI Structs (exact layout match with xf86drm.h & amdgpu_darwin_drm.h)
@@ -134,7 +134,6 @@ struct OwnedDrmVersion {
     _raw: Box<DrmVersion>,
 }
 
-// Raw pointers inside OwnedDrmVersion refer strictly to owned heap fields in the same struct.
 unsafe impl Send for OwnedDrmVersion {}
 
 struct OwnedDrmDevice {
@@ -341,13 +340,13 @@ trait WinsysTransport: Send {
 fn kern_return_to_errno(kr: i32) -> c_int {
     match kr as u32 {
         0 => 0,
-        0xe000_02bd => -ENOMEM, // kIOReturnNoMemory
-        0xe000_02c2 => -EINVAL, // kIOReturnBadArgument
-        0xe000_02c7 => -ENOSYS, // kIOReturnUnsupported
-        0xe000_02c0 => -ENODEV, // kIOReturnNoDevice
-        0xe000_02d8 => -ENODEV, // kIOReturnNotReady
-        0xe000_02f0 => -ENOENT, // kIOReturnNotFound
-        0xe000_02bf => -ENOSPC, // kIOReturnNoSpace
+        0xe000_02bd => -ENOMEM,
+        0xe000_02c2 => -EINVAL,
+        0xe000_02c7 => -ENOSYS,
+        0xe000_02c0 => -ENODEV,
+        0xe000_02d8 => -ENODEV,
+        0xe000_02f0 => -ENOENT,
+        0xe000_02bf => -ENOSPC,
         _ => -EIO,
     }
 }
@@ -419,6 +418,7 @@ impl WinsysTransport for LiveIokitBackend {
 struct MockBo {
     domain: u32,
     aligned_size: u64,
+    #[allow(dead_code)]
     gpu_addr: u64,
     backing: Option<Box<[u8]>>,
 }
@@ -445,11 +445,11 @@ impl MockBackend {
     fn new_navi32() -> Self {
         let info = AMDGpuInfoOut {
             vendor_id: 0x1002,
-            device_id: 0x747E, // Navi 32 / RX 7800 XT
+            device_id: 0x747E,
             revision_id: 0xC8,
             is_apu: 0,
             active_stage: 5,
-            family: 3, // RDNA 3
+            family: 3,
             vram_size_mb: 16384,
             bar0_phys: 0x0000_00F0_0000_0000,
             bar0_size: 16 * 1024 * 1024 * 1024,
@@ -801,9 +801,9 @@ fn map_family_id(family: u32) -> u32 {
 
 fn hw_ids_for_drm_ip(ip_type: u32) -> &'static [u16] {
     match ip_type {
-        AMDGPU_HW_IP_GFX | AMDGPU_HW_IP_COMPUTE => &[11],    // GC
-        AMDGPU_HW_IP_DMA => &[42, 43],                        // SDMA0 / SDMA1
-        AMDGPU_HW_IP_VCN_DEC | AMDGPU_HW_IP_VCN_ENC => &[12], // VCN
+        AMDGPU_HW_IP_GFX | AMDGPU_HW_IP_COMPUTE => &[11],
+        AMDGPU_HW_IP_DMA => &[42, 43],
+        AMDGPU_HW_IP_VCN_DEC | AMDGPU_HW_IP_VCN_ENC => &[12],
         _ => &[],
     }
 }
@@ -1010,7 +1010,7 @@ pub extern "C" fn drmGetDevices2(
     };
 
     if devices.is_null() || max_devices <= 0 {
-        return 1; // Querying count of available devices
+        return 1;
     }
 
     let render_path = CString::new(AMDGPU_DARWIN_RENDER_NODE).unwrap();
@@ -1074,8 +1074,6 @@ pub extern "C" fn drmFreeDevices(devices: *mut *mut DrmDevice, count: c_int) {
 
 #[no_mangle]
 pub extern "C" fn drmIoctl(_fd: c_int, _request: c_ulong, _arg: *mut c_void) -> c_int {
-    // Raw Linux DRM ioctls (syncobj, dma-buf export) are not yet emulated in M5A/M5B;
-    // RADV's primary winsys path uses libdrm_amdgpu calls below.
     -ENOSYS
 }
 

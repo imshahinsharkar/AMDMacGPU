@@ -4,11 +4,29 @@
 #ifndef AMDGPU_BRINGUP_HPP
 #define AMDGPU_BRINGUP_HPP
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "AMDGPUAllocator.hpp"
 #include "AMDGPUDeviceTable.hpp"
 #include "AMDGPUIPDiscovery.hpp"
+#include "AMDGPUSmnStatus.hpp"
+
+struct AMDGpuBoSlot {
+    bool                      inUse;
+    uint32_t                  handle;
+    uint32_t                  domain;
+    uint32_t                  boFlags;
+    uint64_t                  alignedSize;
+    uint64_t                  gpuAddr;
+    uint64_t                  firstPhysAddr;
+    uint32_t                  pageCount;
+    uint32_t                  gartFirstPage;
+    IOBufferMemoryDescriptor *sysMemDesc;
+    void                     *ownerClient;
+};
 
 class AMDGPUBringup : public IOService {
     OSDeclareDefaultStructors(AMDGPUBringup)
@@ -22,25 +40,56 @@ public:
 
     void       fillGpuInfo(AMDGpuInfoOut *out) const;
     void       fillIpBlocks(uint32_t startIndex, AMDGpuIpBlocksOut *out) const;
+    void       fillFwStatus(AMDGpuFwStatusOut *out) const;
+    void       fillMemStats(AMDGpuMemStatsOut *out) const;
+
+    IOReturn   allocBoForClient(void *ownerClient, const AMDGpuAllocBoIn *in, AMDGpuAllocBoOut *out);
+    IOReturn   freeBoForClient(void *ownerClient, uint32_t handle);
+    void       releaseClientBos(void *ownerClient);
+    IOReturn   retainBoMemoryForClient(void *ownerClient,
+                                       uint32_t handle,
+                                       IOOptionBits *options,
+                                       IOMemoryDescriptor **memoryOut);
 
 private:
     IOPCIDevice *fPciDev          = nullptr;
     IOMemoryMap *fMmioMap         = nullptr;
     volatile uint32_t *fMmioBase  = nullptr;
+    IOLock      *fSmnLock         = nullptr;
+    IOLock      *fBoLock          = nullptr;
 
     uint32_t fStage               = 0;
     AMDGpuInfoOut fInfo {};
     AMDGpuIpDiscoveryResult fIpDiscovery {};
+    AMDGpuFwStatusOut fFwStatus {};
+
+    // Milestone 2: VRAM + GART BO allocator state
+    bool                      fAllocatorReady    = false;
+    uint32_t                  fNextBoHandle      = 1u;
+    uint32_t                  fActiveBoCount     = 0u;
+    uint32_t                  fGartPteCount      = 0u;
+    uint32_t                  fActiveGartPtes    = 0u;
+    uint64_t                  fGartTablePhysAddr = 0ULL;
+    IOBufferMemoryDescriptor *fGartTableDesc     = nullptr;
+    uint64_t                 *fGartTableCpu      = nullptr;
+    AMDGpuRangeAllocator      fVramAlloc;
+    AMDGpuRangeAllocator      fGartAlloc;
+    AMDGpuBoSlot              fBoSlots[kMaxActiveBos] {};
 
     const AMDGpuDeviceEntry *lookupDevice(uint16_t devId) const;
     uint32_t readMmio32(uint32_t dwordReg) const;
     void     writeMmio32(uint32_t dwordReg, uint32_t value) const;
+    uint32_t readSmn32(uint32_t smnByteAddr) const;
     bool     readVramIndirect(uint64_t vramByteOffset, uint8_t *dst, size_t byteLen) const;
     bool     readIpDiscoveryBlob(uint64_t vramRelOffset, uint8_t *dst, size_t byteLen, uint8_t *methodOut);
 
     void     recordBarGeometry();
     void     probeStage1Mmio();
     void     probeStage2IpDiscovery();
+    void     probeStage3FwStatus();
+    void     initStage4Allocator();
+    void     teardownAllocator();
+    void     releaseSlotLocked(AMDGpuBoSlot &slot);
     void     publishTelemetry();
 };
 
@@ -51,6 +100,9 @@ public:
     bool     initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override;
     bool     start(IOService *provider) override;
     IOReturn clientClose() override;
+    IOReturn clientMemoryForType(UInt32 type,
+                                 IOOptionBits *options,
+                                 IOMemoryDescriptor **memory) override;
     IOReturn externalMethod(uint32_t selector,
                             IOExternalMethodArguments *arguments,
                             IOExternalMethodDispatch *dispatch,
@@ -61,9 +113,12 @@ private:
     AMDGPUBringup *fProvider = nullptr;
 
     static IOReturn sGetGpuInfo(OSObject *target, void *ref, IOExternalMethodArguments *args);
-    static IOReturn sAllocBoStub(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sAllocBo(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sSubmitCsStub(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sGetIpBlocks(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sGetFwStatus(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sFreeBo(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sGetMemStats(OSObject *target, void *ref, IOExternalMethodArguments *args);
 };
 
 #endif // AMDGPU_BRINGUP_HPP

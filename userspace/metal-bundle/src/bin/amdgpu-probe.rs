@@ -2,8 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 use amdmacgpu_metal_bridge::{
-    hw_id_name, query_fw_status, query_gpu_info, query_ip_blocks, AMDGpuFwStatusOut, AMDGpuInfoOut,
-    AMDGpuIpBlockOut, AMDGpuIpDiscoverySummary, IP_DISCOVERY_SIGNATURE,
+    hw_id_name, query_fw_status, query_gpu_info, query_ip_blocks, query_mem_stats,
+    AMDGpuFwStatusOut, AMDGpuInfoOut, AMDGpuIpBlockOut, AMDGpuIpDiscoverySummary,
+    AMDGpuMemStatsOut, IP_DISCOVERY_SIGNATURE,
+};
+#[cfg(target_os = "macos")]
+use amdmacgpu_metal_bridge::{
+    GpuSession, BO_DOMAIN_GART, BO_DOMAIN_VRAM, BO_FLAG_CPU_ACCESS, BO_FLAG_MAPPABLE,
+    BO_FLAG_ZERO_INIT,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -19,6 +25,8 @@ struct ProbeSnapshot {
     ip_discovery: Option<AMDGpuIpDiscoverySummary>,
     #[serde(default)]
     fw_status: Option<AMDGpuFwStatusOut>,
+    #[serde(default)]
+    mem_stats: Option<AMDGpuMemStatsOut>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +108,7 @@ struct CliArgs {
     from_json: Option<PathBuf>,
     gpu_index: Option<usize>,
     as_json: bool,
+    bo_test: bool,
     show_help: bool,
 }
 
@@ -109,6 +118,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
         from_json: None,
         gpu_index: None,
         as_json: false,
+        bo_test: false,
         show_help: false,
     };
 
@@ -117,6 +127,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
         match arg.as_str() {
             "-h" | "--help" => args.show_help = true,
             "--json" => args.as_json = true,
+            "--bo-test" => args.bo_test = true,
             "--diff" => {
                 let path = it.next().ok_or("--diff requires a path to amdgpu_linux_capture.json")?;
                 args.diff_path = Some(PathBuf::from(path));
@@ -139,7 +150,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
 fn print_usage() {
     println!(
         "\
-amdgpu-probe - Query AMDGPUBringupUserClient (GetGpuInfo + GetIpBlocks + GetFwStatus) and diff vs Linux capture
+amdgpu-probe - Query AMDGPUBringupUserClient, diff vs Linux capture, and smoke-test M2 BO allocator
 
 USAGE:
     amdgpu-probe [OPTIONS]
@@ -147,7 +158,8 @@ USAGE:
 OPTIONS:
     --diff <FILE>       Diff live telemetry & IP blocks against amdgpu_linux_capture.json
     --gpu-index <N>     Select GPU index in Linux capture (default: auto-match PCI ID)
-    --json              Output live macOS snapshot (gpu_info + ip_discovery + fw_status) as JSON
+    --bo-test           Run live Stage 4 GART/VRAM BO alloc, map, read/write, and free smoke test
+    --json              Output live macOS snapshot as JSON
     --from-json <FILE>  Load macOS telemetry from a saved JSON snapshot (offline diffing)
     -h, --help          Show this help message"
     );
@@ -197,7 +209,6 @@ fn parse_linux_ip_block(raw: &LinuxIpBlockRaw) -> Option<ParsedLinuxIp> {
     let minor = raw.minor.as_deref().and_then(parse_num_u64)? as u8;
     let revision = raw.revision.as_deref().and_then(parse_num_u64)? as u8;
 
-    // sysfs path format from tools/linux_capture.py: "<die_id>/<HW_NAME>/<instance>"
     let mut die_id: u16 = 0;
     let mut instance: u8 = 0;
     if let Some(p) = raw.path.as_deref() {
@@ -339,6 +350,158 @@ fn print_fw_status(fw: Option<&AMDGpuFwStatusOut>, active_stage: u16) {
         fw.mp1_c2p_msg_82
     );
     println!("SMU SMN          : {smn_mode}");
+}
+
+fn print_mem_stats(stats: Option<&AMDGpuMemStatsOut>, active_stage: u16) {
+    println!("\n=== Milestone 2 VRAM & GART BO Allocator ===");
+    let Some(s) = stats.filter(|m| m.allocator_ready != 0) else {
+        if active_stage < 4 {
+            println!("Not initialized (boot with amdgpu_stage=4 to enable VRAM/GART BO allocator)");
+        } else {
+            println!("Unavailable (check Stage4Error in ioreg)");
+        }
+        return;
+    };
+
+    println!("Active BOs       : {}", s.active_bo_count);
+    println!(
+        "VRAM Safe Arena  : start=0x{:016x}  size={}  used={}",
+        s.vram_arena_start,
+        format_bytes(s.vram_arena_size),
+        format_bytes(s.vram_used_bytes)
+    );
+    println!(
+        "GART Aperture    : base=0x{:016x}   size={}  used={}",
+        s.gart_aperture_base,
+        format_bytes(s.gart_aperture_size),
+        format_bytes(s.gart_used_bytes)
+    );
+    println!(
+        "GART Shadow PT   : phys=0x{:016x}   ptes={}/{}",
+        s.gart_table_phys_addr, s.active_gart_ptes, s.gart_pte_count
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn run_bo_smoke_test() -> Result<(), String> {
+    println!("\n=== Running Milestone 2 BO Allocator Smoke Test ===");
+    let session = GpuSession::open()
+        .map_err(|kr| format!("failed to open AMDGPUBringupUserClient (0x{:08x})", kr as u32))?;
+
+    let before = session
+        .get_mem_stats()
+        .map_err(|kr| format!("kSelectorGetMemStats failed (0x{:08x})", kr as u32))?;
+    if before.allocator_ready == 0 {
+        return Err("allocator not ready (boot with amdgpu_stage=4)".to_string());
+    }
+
+    // 1. GART BO: alloc 64 KiB, map via IOConnectMapMemory64, write/verify pattern, unmap & free
+    const TEST_SIZE: u64 = 64 * 1024;
+    let gart_bo = session
+        .alloc_bo(TEST_SIZE, BO_DOMAIN_GART, BO_FLAG_CPU_ACCESS | BO_FLAG_ZERO_INIT)
+        .map_err(|kr| format!("GART alloc_bo failed (0x{:08x})", kr as u32))?;
+    println!(
+        "[GART] Allocated handle={} size={} gpu_addr=0x{:016x} first_phys=0x{:016x} pages={}",
+        gart_bo.handle,
+        format_bytes(gart_bo.aligned_size),
+        gart_bo.gpu_addr,
+        gart_bo.first_phys_addr,
+        gart_bo.page_count
+    );
+
+    if (gart_bo.bo_flags & BO_FLAG_MAPPABLE) == 0 {
+        let _ = session.free_bo(gart_bo.handle);
+        return Err("GART BO did not report BO_FLAG_MAPPABLE".to_string());
+    }
+
+    {
+        let mut mapped = session
+            .map_bo(gart_bo.handle)
+            .map_err(|kr| format!("IOConnectMapMemory64 failed for GART BO (0x{:08x})", kr as u32))?;
+        if mapped.len() < TEST_SIZE as usize {
+            return Err(format!("mapped GART BO size {} < {}", mapped.len(), TEST_SIZE));
+        }
+        // Verify zero-init
+        if mapped.as_slice().iter().any(|&b| b != 0) {
+            return Err("GART BO zero-init verification failed".to_string());
+        }
+        // Write deterministic pattern across all 16 pages and read back
+        let buf = mapped.as_mut_slice();
+        for (idx, chunk) in buf.chunks_exact_mut(4).enumerate() {
+            let val = 0xA55A_0000u32 ^ (idx as u32);
+            chunk.copy_from_slice(&val.to_le_bytes());
+        }
+        for (idx, chunk) in mapped.as_slice().chunks_exact(4).enumerate() {
+            let expected = (0xA55A_0000u32 ^ (idx as u32)).to_le_bytes();
+            if chunk != expected {
+                return Err(format!("GART BO readback mismatch at dword {idx}"));
+            }
+        }
+        println!("[GART] Mapped & verified 64 KiB read/write pattern across {} pages: PASS", gart_bo.page_count);
+    }
+
+    let mid = session
+        .get_mem_stats()
+        .map_err(|kr| format!("mid get_mem_stats failed (0x{:08x})", kr as u32))?;
+    if mid.active_gart_ptes < before.active_gart_ptes + gart_bo.page_count {
+        let _ = session.free_bo(gart_bo.handle);
+        return Err(format!(
+            "expected at least {} active GART PTEs, got {}",
+            before.active_gart_ptes + gart_bo.page_count,
+            mid.active_gart_ptes
+        ));
+    }
+
+    session
+        .free_bo(gart_bo.handle)
+        .map_err(|kr| format!("GART free_bo failed (0x{:08x})", kr as u32))?;
+
+    // 2. VRAM BO: allocate inside safe middle arena and free cleanly
+    if before.vram_arena_size >= TEST_SIZE {
+        let vram_bo = session
+            .alloc_bo(TEST_SIZE, BO_DOMAIN_VRAM, BO_FLAG_CPU_ACCESS)
+            .map_err(|kr| format!("VRAM alloc_bo failed (0x{:08x})", kr as u32))?;
+        println!(
+            "[VRAM] Allocated handle={} size={} vram_off=0x{:016x} bar0_phys=0x{:016x} mappable={}",
+            vram_bo.handle,
+            format_bytes(vram_bo.aligned_size),
+            vram_bo.gpu_addr,
+            vram_bo.first_phys_addr,
+            (vram_bo.bo_flags & BO_FLAG_MAPPABLE) != 0
+        );
+
+        let arena_end = before.vram_arena_start + before.vram_arena_size;
+        if vram_bo.gpu_addr < before.vram_arena_start || vram_bo.gpu_addr + vram_bo.aligned_size > arena_end {
+            let _ = session.free_bo(vram_bo.handle);
+            return Err("VRAM BO address fell outside safe VRAM arena".to_string());
+        }
+
+        session
+            .free_bo(vram_bo.handle)
+            .map_err(|kr| format!("VRAM free_bo failed (0x{:08x})", kr as u32))?;
+        println!("[VRAM] Safe-arena allocation & release verified: PASS");
+    } else {
+        println!("[VRAM] Skipping VRAM BO test (safe VRAM arena size = 0)");
+    }
+
+    let after = session
+        .get_mem_stats()
+        .map_err(|kr| format!("after get_mem_stats failed (0x{:08x})", kr as u32))?;
+    if after.active_bo_count != before.active_bo_count
+        || after.gart_used_bytes != before.gart_used_bytes
+        || after.vram_used_bytes != before.vram_used_bytes
+        || after.active_gart_ptes != before.active_gart_ptes
+    {
+        return Err("memory stats did not return to baseline after freeing test BOs".to_string());
+    }
+
+    println!("[PASS] Milestone 2 BO allocator smoke test completed with zero leaks.");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_bo_smoke_test() -> Result<(), String> {
+    Err("--bo-test is only supported on macOS with AMDGPUBringup.kext loaded".to_string())
 }
 
 fn print_linux_dmesg_fw_reference(lines: &[String]) {
@@ -607,10 +770,14 @@ fn load_snapshot(path: &PathBuf) -> Result<ProbeSnapshot, String> {
     if let Ok(snap) = serde_json::from_str::<ProbeSnapshot>(&raw) {
         return Ok(snap);
     }
-    // Backward compatibility with M0 snapshots containing bare AMDGpuInfoOut
     let info = serde_json::from_str::<AMDGpuInfoOut>(&raw)
         .map_err(|e| format!("invalid macOS telemetry JSON {}: {e}", path.display()))?;
-    Ok(ProbeSnapshot { gpu_info: info, ip_discovery: None, fw_status: None })
+    Ok(ProbeSnapshot {
+        gpu_info: info,
+        ip_discovery: None,
+        fw_status: None,
+        mem_stats: None,
+    })
 }
 
 fn main() -> ExitCode {
@@ -645,7 +812,8 @@ fn main() -> ExitCode {
         };
         let ip_discovery = query_ip_blocks().ok();
         let fw_status = query_fw_status().ok();
-        ProbeSnapshot { gpu_info, ip_discovery, fw_status }
+        let mem_stats = query_mem_stats().ok();
+        ProbeSnapshot { gpu_info, ip_discovery, fw_status, mem_stats }
     };
 
     if args.as_json {
@@ -659,6 +827,14 @@ fn main() -> ExitCode {
     } else {
         print_telemetry(&snapshot.gpu_info, snapshot.ip_discovery.as_ref());
         print_fw_status(snapshot.fw_status.as_ref(), snapshot.gpu_info.active_stage);
+        print_mem_stats(snapshot.mem_stats.as_ref(), snapshot.gpu_info.active_stage);
+    }
+
+    if args.bo_test {
+        if let Err(e) = run_bo_smoke_test() {
+            eprintln!("error: BO smoke test failed: {e}");
+            return ExitCode::FAILURE;
+        }
     }
 
     if let Some(ref diff_path) = args.diff_path {

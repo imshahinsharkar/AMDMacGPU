@@ -30,16 +30,16 @@ all: $(MACOS_DIR)/$(KEXT_NAME) audit
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/AMDGPUBringup.o: AMDGPUBringup.cpp AMDGPUBringup.hpp AMDGPUDeviceTable.hpp AMDGPUIPDiscovery.hpp AMDGPUSmnStatus.hpp \vert{}$(BUILD_DIR)
-	$(CXX)$(CXXFLAGS) -c $< -o$@
+$(BUILD_DIR)/AMDGPUBringup.o: AMDGPUBringup.cpp AMDGPUBringup.hpp AMDGPUDeviceTable.hpp AMDGPUIPDiscovery.hpp AMDGPUSmnStatus.hpp AMDGPUAllocator.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/kmod_info.o: kmod_info.c \vert{}$(BUILD_DIR)
-	$(CC)$(CFLAGS) -c $< -o$@
+$(BUILD_DIR)/kmod_info.o: kmod_info.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
 
-$(MACOS_DIR)/$(KEXT_NAME):$(OBJS) Info.plist
+$(MACOS_DIR)/$(KEXT_NAME): $(OBJS) Info.plist
 	mkdir -p $(MACOS_DIR)
 	cp Info.plist $(KEXT_DIR)/Contents/Info.plist
-	$(CXX)$(LDFLAGS) $(OBJS) -o$@
+	$(CXX) $(LDFLAGS) $(OBJS) -o $@
 
 audit: $(MACOS_DIR)/$(KEXT_NAME)
 	@echo "Checking for accidental unresolved local globals..."

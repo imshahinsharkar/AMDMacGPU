@@ -15,8 +15,18 @@ bool AMDGPUBringup::init(OSDictionary *dict) {
     bzero(&fInfo, sizeof(fInfo));
     bzero(&fIpDiscovery, sizeof(fIpDiscovery));
     bzero(&fFwStatus, sizeof(fFwStatus));
+    bzero(fBoSlots, sizeof(fBoSlots));
+    fVramAlloc.reset();
+    fGartAlloc.reset();
+
     fSmnLock = IOLockAlloc();
-    return fSmnLock != nullptr;
+    fBoLock  = IOLockAlloc();
+    if (!fSmnLock || !fBoLock) {
+        if (fSmnLock) { IOLockFree(fSmnLock); fSmnLock = nullptr; }
+        if (fBoLock)  { IOLockFree(fBoLock);  fBoLock  = nullptr; }
+        return false;
+    }
+    return true;
 }
 
 const AMDGpuDeviceEntry *AMDGPUBringup::lookupDevice(uint16_t devId) const {
@@ -77,13 +87,17 @@ bool AMDGPUBringup::start(IOService *provider) {
         probeStage3FwStatus();
     }
 
+    // Stage 4 (opt-in): initialize safe VRAM arena & shadow GART BO allocator (zero GPU writes)
+    if (fStage >= 4) {
+        initStage4Allocator();
+    }
+
     publishTelemetry();
     registerService();
 
-    IOLog("AMDGPUBringup: dev=0x%04x rev=0x%02x stage=%u vram=%uMB ipMagic=0x%08x ipBlocks=%u method=%u fwFlags=0x%08x\n",
+    IOLog("AMDGPUBringup: dev=0x%04x rev=0x%02x stage=%u vram=%uMB ipBlocks=%u fwFlags=0x%08x allocReady=%u\n",
           fInfo.deviceId, fInfo.revisionId, fStage, fInfo.vramSizeMB,
-          fInfo.ipDiscoveryMagic, fIpDiscovery.totalBlocks, fIpDiscovery.readMethod,
-          fFwStatus.probeFlags);
+          fIpDiscovery.totalBlocks, fFwStatus.probeFlags, fAllocatorReady ? 1u : 0u);
     return true;
 }
 
@@ -295,6 +309,361 @@ void AMDGPUBringup::probeStage3FwStatus() {
     amdgpuDecodeFwStatusFlags(&fFwStatus);
 }
 
+void AMDGPUBringup::initStage4Allocator() {
+    IOLockLock(fBoLock);
+
+    // 1. Carve safe VRAM arena between UEFI GOP framebuffer (bottom) and IP Discovery/PSP (top)
+    const uint64_t totalVramBytes = static_cast<uint64_t>(fInfo.vramSizeMB) * 1024ULL * 1024ULL;
+    uint64_t vramStart = 0ULL;
+    uint64_t vramSize  = 0ULL;
+    amdgpuComputeSafeVramArena(totalVramBytes, &vramStart, &vramSize);
+    fVramAlloc.init(vramStart, vramSize);
+
+    // 2. Place GART aperture safely above VRAM (at least 4 GiB)
+    uint64_t gartBase = kGartDefaultApertureBase;
+    if (totalVramBytes > gartBase) {
+        gartBase = amdgpuAlignUp(totalVramBytes, 256ULL * 1024ULL * 1024ULL);
+    }
+    const uint64_t gartSize = kGartDefaultApertureSize;
+    const uint32_t pteCount = static_cast<uint32_t>(gartSize / kGpuPageSize);
+    const size_t   pteBytes = static_cast<size_t>(pteCount) * sizeof(uint64_t); // 256 KiB
+
+    // Allocate physically contiguous shadow GART PTE table (staged for Milestone 3 VM_CONTEXT0)
+    fGartTableDesc = IOBufferMemoryDescriptor::withOptions(
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+        static_cast<vm_size_t>(pteBytes),
+        static_cast<vm_offset_t>(kGpuPageSize));
+
+    if (!fGartTableDesc) {
+        IOLockUnlock(fBoLock);
+        setProperty("Stage4Error", "Failed to allocate 256 KiB contiguous shadow GART page table");
+        return;
+    }
+
+    if (fGartTableDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        fGartTableDesc->release();
+        fGartTableDesc = nullptr;
+        IOLockUnlock(fBoLock);
+        setProperty("Stage4Error", "Failed to wire shadow GART page table");
+        return;
+    }
+
+    IOByteCount segLen = 0;
+    fGartTablePhysAddr = fGartTableDesc->getPhysicalSegment(0, &segLen);
+    fGartTableCpu      = static_cast<uint64_t *>(fGartTableDesc->getBytesNoCopy());
+
+    if (!fGartTableCpu || fGartTablePhysAddr == 0ULL || segLen < pteBytes) {
+        fGartTableDesc->complete(kIODirectionInOut);
+        fGartTableDesc->release();
+        fGartTableDesc     = nullptr;
+        fGartTableCpu      = nullptr;
+        fGartTablePhysAddr = 0ULL;
+        IOLockUnlock(fBoLock);
+        setProperty("Stage4Error", "Shadow GART page table physical segment non-contiguous or invalid");
+        return;
+    }
+
+    bzero(fGartTableCpu, pteBytes);
+    fGartPteCount   = pteCount;
+    fActiveGartPtes = 0u;
+    fGartAlloc.init(gartBase, gartSize);
+    fAllocatorReady = true;
+
+    IOLockUnlock(fBoLock);
+}
+
+void AMDGPUBringup::releaseSlotLocked(AMDGpuBoSlot &slot) {
+    if (!slot.inUse) return;
+
+    if (slot.domain == kBoDomainGart) {
+        if (fGartTableCpu && slot.gartFirstPage + slot.pageCount <= fGartPteCount) {
+            for (uint32_t p = 0; p < slot.pageCount; ++p) {
+                if (fGartTableCpu[slot.gartFirstPage + p] != 0ULL) {
+                    fGartTableCpu[slot.gartFirstPage + p] = 0ULL;
+                    if (fActiveGartPtes > 0u) --fActiveGartPtes;
+                }
+            }
+        }
+        fGartAlloc.freeRange(slot.gpuAddr, slot.alignedSize);
+        if (slot.sysMemDesc) {
+            slot.sysMemDesc->complete(kIODirectionInOut);
+            slot.sysMemDesc->release();
+            slot.sysMemDesc = nullptr;
+        }
+    } else if (slot.domain == kBoDomainVram) {
+        fVramAlloc.freeRange(slot.gpuAddr, slot.alignedSize);
+    }
+
+    bzero(&slot, sizeof(slot));
+    if (fActiveBoCount > 0u) --fActiveBoCount;
+}
+
+void AMDGPUBringup::teardownAllocator() {
+    if (!fBoLock) return;
+    IOLockLock(fBoLock);
+
+    for (uint32_t i = 0; i < kMaxActiveBos; ++i) {
+        if (fBoSlots[i].inUse) {
+            releaseSlotLocked(fBoSlots[i]);
+        }
+    }
+
+    if (fGartTableDesc) {
+        fGartTableDesc->complete(kIODirectionInOut);
+        fGartTableDesc->release();
+        fGartTableDesc = nullptr;
+    }
+    fGartTableCpu      = nullptr;
+    fGartTablePhysAddr = 0ULL;
+    fGartPteCount      = 0u;
+    fActiveGartPtes    = 0u;
+    fAllocatorReady    = false;
+    fVramAlloc.reset();
+    fGartAlloc.reset();
+
+    IOLockUnlock(fBoLock);
+}
+
+IOReturn AMDGPUBringup::allocBoForClient(void *ownerClient,
+                                         const AMDGpuAllocBoIn *in,
+                                         AMDGpuAllocBoOut *out) {
+    if (!ownerClient || !in || !out) return kIOReturnBadArgument;
+    if (in->sizeBytes == 0ULL || in->sizeBytes > kMaxSingleBoSizeBytes) {
+        return kIOReturnBadArgument;
+    }
+    if (in->domain != kBoDomainGart && in->domain != kBoDomainVram) {
+        return kIOReturnBadArgument;
+    }
+
+    const uint64_t alignedSize = amdgpuAlignUp(in->sizeBytes, kGpuPageSize);
+    if (alignedSize == 0ULL || alignedSize > kMaxSingleBoSizeBytes) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t pageCount = static_cast<uint32_t>(alignedSize / kGpuPageSize);
+
+    IOLockLock(fBoLock);
+    if (!fAllocatorReady) {
+        IOLockUnlock(fBoLock);
+        return kIOReturnNotReady;
+    }
+
+    // Find an empty BO table slot
+    int32_t freeIdx = -1;
+    for (uint32_t i = 0; i < kMaxActiveBos; ++i) {
+        if (!fBoSlots[i].inUse) {
+            freeIdx = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    if (freeIdx < 0) {
+        IOLockUnlock(fBoLock);
+        return kIOReturnNoSpace;
+    }
+
+    AMDGpuBoSlot &slot = fBoSlots[freeIdx];
+    bzero(&slot, sizeof(slot));
+
+    if (in->domain == kBoDomainGart) {
+        uint64_t gpuAddr = 0ULL;
+        if (!fGartAlloc.alloc(alignedSize, kGpuPageSize, &gpuAddr)) {
+            IOLockUnlock(fBoLock);
+            return kIOReturnNoMemory;
+        }
+
+        const uint32_t firstPage = static_cast<uint32_t>((gpuAddr - fGartAlloc.base()) / kGpuPageSize);
+        if (firstPage + pageCount > fGartPteCount) {
+            fGartAlloc.freeRange(gpuAddr, alignedSize);
+            IOLockUnlock(fBoLock);
+            return kIOReturnNoMemory;
+        }
+
+        IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::withOptions(
+            kIODirectionInOut | kIOMemoryKernelUserShared,
+            static_cast<vm_size_t>(alignedSize),
+            static_cast<vm_offset_t>(kGpuPageSize));
+        if (!desc) {
+            fGartAlloc.freeRange(gpuAddr, alignedSize);
+            IOLockUnlock(fBoLock);
+            return kIOReturnNoMemory;
+        }
+
+        if (desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            desc->release();
+            fGartAlloc.freeRange(gpuAddr, alignedSize);
+            IOLockUnlock(fBoLock);
+            return kIOReturnNoMemory;
+        }
+
+        if ((in->flags & kBoFlagZeroInit) != 0u) {
+            void *cpuPtr = desc->getBytesNoCopy();
+            if (cpuPtr) bzero(cpuPtr, static_cast<size_t>(alignedSize));
+        }
+
+        // Populate AMD 64-bit shadow GART PTEs for every 4 KiB scatter-gather page
+        uint32_t pageIdx = 0u;
+        uint64_t firstPhys = 0ULL;
+        IOByteCount offset = 0;
+        const auto family = static_cast<AMDGpuFamily>(fInfo.family);
+
+        while (offset < static_cast<IOByteCount>(alignedSize) && pageIdx < pageCount) {
+            IOByteCount segLen = 0;
+            const addr64_t segPhys = desc->getPhysicalSegment(offset, &segLen);
+            if (segPhys == 0ULL || segLen == 0) {
+                break;
+            }
+            if (firstPhys == 0ULL) firstPhys = segPhys;
+
+            IOByteCount consumed = 0;
+            while (consumed < segLen && pageIdx < pageCount) {
+                const uint64_t pagePhys = segPhys + consumed;
+                fGartTableCpu[firstPage + pageIdx] = amdgpuEncodeGartPte(pagePhys, family);
+                ++pageIdx;
+                consumed += kGpuPageSize;
+            }
+            offset += segLen;
+        }
+
+        if (pageIdx != pageCount) {
+            for (uint32_t p = 0; p < pageIdx; ++p) {
+                fGartTableCpu[firstPage + p] = 0ULL;
+            }
+            desc->complete(kIODirectionInOut);
+            desc->release();
+            fGartAlloc.freeRange(gpuAddr, alignedSize);
+            IOLockUnlock(fBoLock);
+            return kIOReturnInternalError;
+        }
+
+        fActiveGartPtes   += pageCount;
+        slot.inUse         = true;
+        slot.handle        = fNextBoHandle++;
+        if (fNextBoHandle == 0u) fNextBoHandle = 1u;
+        slot.domain        = kBoDomainGart;
+        slot.boFlags       = (in->flags & (kBoFlagCpuAccess | kBoFlagZeroInit)) | kBoFlagMappable;
+        slot.alignedSize   = alignedSize;
+        slot.gpuAddr       = gpuAddr;
+        slot.firstPhysAddr = firstPhys;
+        slot.pageCount     = pageCount;
+        slot.gartFirstPage = firstPage;
+        slot.sysMemDesc    = desc;
+        slot.ownerClient   = ownerClient;
+        ++fActiveBoCount;
+    } else {
+        // VRAM domain BO (carved safely inside [vramArenaStart, vramArenaStart + vramArenaSize))
+        if (fVramAlloc.totalSize() == 0ULL) {
+            IOLockUnlock(fBoLock);
+            return kIOReturnNoMemory;
+        }
+
+        uint64_t vramOffset = 0ULL;
+        if (!fVramAlloc.alloc(alignedSize, kGpuPageSize, &vramOffset)) {
+            IOLockUnlock(fBoLock);
+            return kIOReturnNoMemory;
+        }
+
+        const bool bar0Covers =
+            (fInfo.bar0Phys != 0ULL) &&
+            (vramOffset + alignedSize <= fInfo.bar0Size);
+
+        slot.inUse         = true;
+        slot.handle        = fNextBoHandle++;
+        if (fNextBoHandle == 0u) fNextBoHandle = 1u;
+        slot.domain        = kBoDomainVram;
+        slot.boFlags       = (in->flags & kBoFlagCpuAccess) | (bar0Covers ? kBoFlagMappable : 0u);
+        slot.alignedSize   = alignedSize;
+        slot.gpuAddr       = vramOffset;
+        slot.firstPhysAddr = bar0Covers ? (fInfo.bar0Phys + vramOffset) : 0ULL;
+        slot.pageCount     = pageCount;
+        slot.gartFirstPage = 0u;
+        slot.sysMemDesc    = nullptr;
+        slot.ownerClient   = ownerClient;
+        ++fActiveBoCount;
+    }
+
+    out->handle        = slot.handle;
+    out->domain        = slot.domain;
+    out->alignedSize   = slot.alignedSize;
+    out->gpuAddr       = slot.gpuAddr;
+    out->firstPhysAddr = slot.firstPhysAddr;
+    out->pageCount     = slot.pageCount;
+    out->boFlags       = slot.boFlags;
+
+    IOLockUnlock(fBoLock);
+    return kIOReturnSuccess;
+}
+
+IOReturn AMDGPUBringup::freeBoForClient(void *ownerClient, uint32_t handle) {
+    if (!ownerClient || handle == 0u) return kIOReturnBadArgument;
+
+    IOLockLock(fBoLock);
+    for (uint32_t i = 0; i < kMaxActiveBos; ++i) {
+        if (fBoSlots[i].inUse &&
+            fBoSlots[i].handle == handle &&
+            fBoSlots[i].ownerClient == ownerClient) {
+            releaseSlotLocked(fBoSlots[i]);
+            IOLockUnlock(fBoLock);
+            return kIOReturnSuccess;
+        }
+    }
+    IOLockUnlock(fBoLock);
+    return kIOReturnNotFound;
+}
+
+void AMDGPUBringup::releaseClientBos(void *ownerClient) {
+    if (!ownerClient || !fBoLock) return;
+
+    IOLockLock(fBoLock);
+    for (uint32_t i = 0; i < kMaxActiveBos; ++i) {
+        if (fBoSlots[i].inUse && fBoSlots[i].ownerClient == ownerClient) {
+            releaseSlotLocked(fBoSlots[i]);
+        }
+    }
+    IOLockUnlock(fBoLock);
+}
+
+IOReturn AMDGPUBringup::retainBoMemoryForClient(void *ownerClient,
+                                                uint32_t handle,
+                                                IOOptionBits *options,
+                                                IOMemoryDescriptor **memoryOut) {
+    if (!ownerClient || handle == 0u || !memoryOut) return kIOReturnBadArgument;
+    *memoryOut = nullptr;
+
+    IOLockLock(fBoLock);
+    for (uint32_t i = 0; i < kMaxActiveBos; ++i) {
+        const AMDGpuBoSlot &slot = fBoSlots[i];
+        if (!slot.inUse || slot.handle != handle || slot.ownerClient != ownerClient) {
+            continue;
+        }
+
+        if (slot.domain == kBoDomainGart && slot.sysMemDesc) {
+            slot.sysMemDesc->retain();
+            *memoryOut = slot.sysMemDesc;
+            IOLockUnlock(fBoLock);
+            return kIOReturnSuccess;
+        }
+
+        if (slot.domain == kBoDomainVram &&
+            (slot.boFlags & kBoFlagMappable) != 0u &&
+            slot.firstPhysAddr != 0ULL) {
+            IOMemoryDescriptor *vramDesc = IOMemoryDescriptor::withPhysicalAddress(
+                static_cast<IOPhysicalAddress>(slot.firstPhysAddr),
+                static_cast<IOByteCount>(slot.alignedSize),
+                kIODirectionInOut);
+            IOLockUnlock(fBoLock);
+            if (!vramDesc) return kIOReturnNoMemory;
+            if (options) *options |= kIOMapWriteCombineCache;
+            *memoryOut = vramDesc; // already retained (+1) for IOUserClient caller
+            return kIOReturnSuccess;
+        }
+
+        IOLockUnlock(fBoLock);
+        return kIOReturnUnsupported;
+    }
+
+    IOLockUnlock(fBoLock);
+    return kIOReturnNotFound;
+}
+
 void AMDGPUBringup::publishTelemetry() {
     const auto *entry = lookupDevice(fInfo.deviceId);
     setProperty("GPUCodename", entry ? entry->codename : "Unknown AMD GPU");
@@ -347,6 +716,17 @@ void AMDGPUBringup::publishTelemetry() {
         setProperty("SMU_InterruptsEnabled", (fFwStatus.probeFlags & kFwFlagSmuFwInterruptsEn) != 0);
         setProperty("SMU_ResponseReady", (fFwStatus.probeFlags & kFwFlagSmuResponseReady) != 0);
     }
+
+    // Publish Stage 4 allocator telemetry when initialized
+    setProperty("AllocatorReady", fAllocatorReady);
+    if (fAllocatorReady) {
+        setProperty("VRAMArenaStart", fVramAlloc.base(), 64);
+        setProperty("VRAMArenaSize", fVramAlloc.totalSize(), 64);
+        setProperty("GARTApertureBase", fGartAlloc.base(), 64);
+        setProperty("GARTApertureSize", fGartAlloc.totalSize(), 64);
+        setProperty("GARTTablePhysAddr", fGartTablePhysAddr, 64);
+        setProperty("GARTPteCount", static_cast<uint64_t>(fGartPteCount), 32);
+    }
 }
 
 void AMDGPUBringup::fillGpuInfo(AMDGpuInfoOut *out) const {
@@ -384,7 +764,28 @@ void AMDGPUBringup::fillFwStatus(AMDGpuFwStatusOut *out) const {
     if (out) *out = fFwStatus;
 }
 
+void AMDGPUBringup::fillMemStats(AMDGpuMemStatsOut *out) const {
+    if (!out) return;
+    bzero(out, sizeof(*out));
+    if (!fBoLock) return;
+
+    IOLockLock(fBoLock);
+    out->allocatorReady    = fAllocatorReady ? 1u : 0u;
+    out->activeBoCount     = fActiveBoCount;
+    out->vramArenaStart    = fVramAlloc.base();
+    out->vramArenaSize     = fVramAlloc.totalSize();
+    out->vramUsedBytes     = fVramAlloc.usedBytes();
+    out->gartApertureBase  = fGartAlloc.base();
+    out->gartApertureSize  = fGartAlloc.totalSize();
+    out->gartUsedBytes     = fGartAlloc.usedBytes();
+    out->gartTablePhysAddr = fGartTablePhysAddr;
+    out->gartPteCount      = fGartPteCount;
+    out->activeGartPtes    = fActiveGartPtes;
+    IOLockUnlock(fBoLock);
+}
+
 void AMDGPUBringup::stop(IOService *provider) {
+    teardownAllocator();
     if (fMmioMap) {
         fMmioMap->release();
         fMmioMap = nullptr;
@@ -394,6 +795,10 @@ void AMDGPUBringup::stop(IOService *provider) {
 }
 
 void AMDGPUBringup::free() {
+    if (fBoLock) {
+        IOLockFree(fBoLock);
+        fBoLock = nullptr;
+    }
     if (fSmnLock) {
         IOLockFree(fSmnLock);
         fSmnLock = nullptr;
@@ -421,8 +826,18 @@ bool AMDGPUBringupUserClient::start(IOService *provider) {
 }
 
 IOReturn AMDGPUBringupUserClient::clientClose() {
+    if (fProvider) {
+        fProvider->releaseClientBos(this);
+    }
     terminate();
     return kIOReturnSuccess;
+}
+
+IOReturn AMDGPUBringupUserClient::clientMemoryForType(UInt32 type,
+                                                      IOOptionBits *options,
+                                                      IOMemoryDescriptor **memory) {
+    if (!fProvider || !memory) return kIOReturnBadArgument;
+    return fProvider->retainBoMemoryForClient(this, type, options, memory);
 }
 
 IOReturn AMDGPUBringupUserClient::sGetGpuInfo(OSObject *target, void *, IOExternalMethodArguments *args) {
@@ -436,8 +851,21 @@ IOReturn AMDGPUBringupUserClient::sGetGpuInfo(OSObject *target, void *, IOExtern
     return kIOReturnSuccess;
 }
 
-IOReturn AMDGPUBringupUserClient::sAllocBoStub(OSObject *, void *, IOExternalMethodArguments *) {
-    return kIOReturnUnsupported; // Milestone 2: GART / VRAM BO allocator
+IOReturn AMDGPUBringupUserClient::sAllocBo(OSObject *target, void *, IOExternalMethodArguments *args) {
+    auto *self = static_cast<AMDGPUBringupUserClient *>(target);
+    if (!self || !self->fProvider ||
+        !args->structureInput || args->structureInputSize < sizeof(AMDGpuAllocBoIn) ||
+        !args->structureOutput || args->structureOutputSize < sizeof(AMDGpuAllocBoOut)) {
+        return kIOReturnBadArgument;
+    }
+    const auto *in = static_cast<const AMDGpuAllocBoIn *>(args->structureInput);
+    auto *out      = static_cast<AMDGpuAllocBoOut *>(args->structureOutput);
+
+    const IOReturn kr = self->fProvider->allocBoForClient(self, in, out);
+    if (kr == kIOReturnSuccess) {
+        args->structureOutputSize = sizeof(AMDGpuAllocBoOut);
+    }
+    return kr;
 }
 
 IOReturn AMDGPUBringupUserClient::sSubmitCsStub(OSObject *, void *, IOExternalMethodArguments *) {
@@ -471,17 +899,43 @@ IOReturn AMDGPUBringupUserClient::sGetFwStatus(OSObject *target, void *, IOExter
     return kIOReturnSuccess;
 }
 
+IOReturn AMDGPUBringupUserClient::sFreeBo(OSObject *target, void *, IOExternalMethodArguments *args) {
+    auto *self = static_cast<AMDGPUBringupUserClient *>(target);
+    if (!self || !self->fProvider ||
+        !args->structureInput || args->structureInputSize < sizeof(AMDGpuFreeBoIn)) {
+        return kIOReturnBadArgument;
+    }
+    const auto *in = static_cast<const AMDGpuFreeBoIn *>(args->structureInput);
+    return self->fProvider->freeBoForClient(self, in->handle);
+}
+
+IOReturn AMDGPUBringupUserClient::sGetMemStats(OSObject *target, void *, IOExternalMethodArguments *args) {
+    auto *self = static_cast<AMDGPUBringupUserClient *>(target);
+    if (!self || !self->fProvider || !args->structureOutput ||
+        args->structureOutputSize < sizeof(AMDGpuMemStatsOut)) {
+        return kIOReturnBadArgument;
+    }
+    self->fProvider->fillMemStats(static_cast<AMDGpuMemStatsOut *>(args->structureOutput));
+    args->structureOutputSize = sizeof(AMDGpuMemStatsOut);
+    return kIOReturnSuccess;
+}
+
 IOReturn AMDGPUBringupUserClient::externalMethod(uint32_t selector,
                                                  IOExternalMethodArguments *arguments,
                                                  IOExternalMethodDispatch *dispatch,
                                                  OSObject *target,
                                                  void *reference) {
+    (void)dispatch;
+    (void)target;
+
     static const IOExternalMethodDispatch kDispatchTable[kSelectorCount] = {
         { sGetGpuInfo,   0, 0,                          0, sizeof(AMDGpuInfoOut)     },
-        { sAllocBoStub,  0, kIOUCVariableStructureSize, 0, kIOUCVariableStructureSize },
+        { sAllocBo,      0, sizeof(AMDGpuAllocBoIn),    0, sizeof(AMDGpuAllocBoOut)  },
         { sSubmitCsStub, 0, kIOUCVariableStructureSize, 0, kIOUCVariableStructureSize },
-        { sGetIpBlocks,  0, sizeof(AMDGpuIpBlocksIn),   0, sizeof(AMDGpuIpBlocksOut)  },
-        { sGetFwStatus,  0, 0,                          0, sizeof(AMDGpuFwStatusOut)  },
+        { sGetIpBlocks,  0, sizeof(AMDGpuIpBlocksIn),   0, sizeof(AMDGpuIpBlocksOut) },
+        { sGetFwStatus,  0, 0,                          0, sizeof(AMDGpuFwStatusOut) },
+        { sFreeBo,       0, sizeof(AMDGpuFreeBoIn),     0, 0                         },
+        { sGetMemStats,  0, 0,                          0, sizeof(AMDGpuMemStatsOut) },
     };
 
     if (selector >= kSelectorCount) return kIOReturnBadArgument;

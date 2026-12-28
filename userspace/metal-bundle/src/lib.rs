@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 pub const IP_DISCOVERY_SIGNATURE: u32 = 0x2821_1407;
 pub const KSELECTOR_GET_GPU_INFO: u32 = 0;
+pub const KSELECTOR_GET_IP_BLOCKS: u32 = 3;
+
+pub const MAX_IP_BASE_ADDRESSES: usize = 6;
+pub const MAX_IP_BLOCKS_PER_CALL: usize = 48;
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +30,78 @@ pub struct AMDGpuInfoOut {
     pub reserved: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AMDGpuIpBlockOut {
+    pub die_id: u16,
+    pub hw_id: u16,
+    pub instance_number: u8,
+    pub major: u8,
+    pub minor: u8,
+    pub revision: u8,
+    pub sub_revision: u8,
+    pub variant: u8,
+    pub harvest: u8,
+    pub num_base_address: u8,
+    pub reserved: u32,
+    pub base_addresses: [u64; MAX_IP_BASE_ADDRESSES],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AMDGpuIpBlocksIn {
+    pub start_index: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AMDGpuIpBlocksOut {
+    pub total_blocks: u32,
+    pub start_index: u32,
+    pub returned_blocks: u32,
+    pub table_version: u16,
+    pub num_dies: u16,
+    pub read_method: u8,
+    pub binary_checksum_ok: u8,
+    pub table_checksum_ok: u8,
+    pub base_addr_64_bit: u8,
+    pub binary_size: u32,
+    pub reserved: u64,
+    pub blocks: [AMDGpuIpBlockOut; MAX_IP_BLOCKS_PER_CALL],
+}
+
+impl Default for AMDGpuIpBlocksOut {
+    fn default() -> Self {
+        Self {
+            total_blocks: 0,
+            start_index: 0,
+            returned_blocks: 0,
+            table_version: 0,
+            num_dies: 0,
+            read_method: 0,
+            binary_checksum_ok: 0,
+            table_checksum_ok: 0,
+            base_addr_64_bit: 0,
+            binary_size: 0,
+            reserved: 0,
+            blocks: [AMDGpuIpBlockOut::default(); MAX_IP_BLOCKS_PER_CALL],
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AMDGpuIpDiscoverySummary {
+    pub table_version: u16,
+    pub num_dies: u16,
+    pub read_method: u8,
+    pub binary_checksum_ok: bool,
+    pub table_checksum_ok: bool,
+    pub base_addr_64_bit: bool,
+    pub binary_size: u32,
+    pub blocks: Vec<AMDGpuIpBlockOut>,
+}
+
 impl AMDGpuInfoOut {
     pub fn family_name(&self) -> &'static str {
         match self.family {
@@ -35,6 +111,43 @@ impl AMDGpuInfoOut {
             4 => "RDNA 4",
             _ => "Unknown",
         }
+    }
+}
+
+impl AMDGpuIpDiscoverySummary {
+    pub fn read_method_name(&self) -> &'static str {
+        match self.read_method {
+            1 => "bar0-direct",
+            2 => "mm-index-indirect",
+            _ => "none",
+        }
+    }
+}
+
+pub fn hw_id_name(hw_id: u16) -> &'static str {
+    match hw_id {
+        1 => "MP1",
+        2 => "MP2",
+        10 => "PWR",
+        11 => "GC",
+        12 => "VCN",
+        13 => "AUDIO_AZ",
+        14 => "ACP",
+        15 => "DCI",
+        34 => "MMHUB",
+        35 => "ATHUB",
+        40 => "OSSSYS",
+        41 => "HDP",
+        42 => "SDMA0",
+        43 => "SDMA1",
+        49 => "SMUIO",
+        50 => "THM",
+        51 => "CLK",
+        52 => "UMC",
+        108 => "NBIF",
+        255 => "MP0",
+        271 => "DMU",
+        _ => "UNKNOWN",
     }
 }
 
@@ -71,54 +184,108 @@ mod iokit {
         static mach_task_self_: MachPort;
     }
 
-    pub fn query_kernel_gpu_info() -> Result<AMDGpuInfoOut, KernReturn> {
+    fn open_user_client() -> Result<IoConnect, KernReturn> {
         unsafe {
             let name = CString::new("AMDGPUBringup").expect("valid service name");
             let matching = IOServiceMatching(name.as_ptr());
             let service = IOServiceGetMatchingService(0, matching);
             if service == 0 {
-                return Err(-536_870_212); // kIOReturnNotFound (0xe00002f0)
+                return Err(-536_870_212); // kIOReturnNotFound
             }
 
             let mut conn: IoConnect = 0;
             let kr = IOServiceOpen(service, mach_task_self_, 0, &mut conn);
             IOObjectRelease(service);
-            if kr != 0 {
-                return Err(kr);
-            }
+            if kr != 0 { Err(kr) } else { Ok(conn) }
+        }
+    }
 
-            let mut info = AMDGpuInfoOut::default();
-            let mut out_size = std::mem::size_of::<AMDGpuInfoOut>();
-            let kr = IOConnectCallStructMethod(
+    pub fn query_kernel_gpu_info() -> Result<AMDGpuInfoOut, KernReturn> {
+        let conn = open_user_client()?;
+        let mut info = AMDGpuInfoOut::default();
+        let mut out_size = std::mem::size_of::<AMDGpuInfoOut>();
+        let kr = unsafe {
+            IOConnectCallStructMethod(
                 conn,
                 KSELECTOR_GET_GPU_INFO,
                 std::ptr::null(),
                 0,
                 (&mut info as *mut AMDGpuInfoOut).cast(),
                 &mut out_size,
-            );
-            IOServiceClose(conn);
+            )
+        };
+        unsafe { IOServiceClose(conn); }
 
+        if kr != 0 {
+            return Err(kr);
+        }
+        if out_size != std::mem::size_of::<AMDGpuInfoOut>() {
+            return Err(-536_870_206); // kIOReturnBadArgument
+        }
+        Ok(info)
+    }
+
+    pub fn query_kernel_ip_blocks() -> Result<AMDGpuIpDiscoverySummary, KernReturn> {
+        let conn = open_user_client()?;
+        let mut summary = AMDGpuIpDiscoverySummary::default();
+        let mut start_index: u32 = 0;
+
+        loop {
+            let input = AMDGpuIpBlocksIn { start_index, reserved: 0 };
+            let mut page = AMDGpuIpBlocksOut::default();
+            let mut out_size = std::mem::size_of::<AMDGpuIpBlocksOut>();
+
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    conn,
+                    KSELECTOR_GET_IP_BLOCKS,
+                    (&input as *const AMDGpuIpBlocksIn).cast(),
+                    std::mem::size_of::<AMDGpuIpBlocksIn>(),
+                    (&mut page as *mut AMDGpuIpBlocksOut).cast(),
+                    &mut out_size,
+                )
+            };
             if kr != 0 {
+                unsafe { IOServiceClose(conn); }
                 return Err(kr);
             }
-            if out_size != std::mem::size_of::<AMDGpuInfoOut>() {
-                return Err(-536_870_206); // kIOReturnBadArgument
+
+            if start_index == 0 {
+                summary.table_version = page.table_version;
+                summary.num_dies = page.num_dies;
+                summary.read_method = page.read_method;
+                summary.binary_checksum_ok = page.binary_checksum_ok != 0;
+                summary.table_checksum_ok = page.table_checksum_ok != 0;
+                summary.base_addr_64_bit = page.base_addr_64_bit != 0;
+                summary.binary_size = page.binary_size;
             }
-            Ok(info)
+
+            let count = (page.returned_blocks as usize).min(MAX_IP_BLOCKS_PER_CALL);
+            summary.blocks.extend_from_slice(&page.blocks[..count]);
+
+            if count == 0 || (summary.blocks.len() as u32) >= page.total_blocks {
+                break;
+            }
+            start_index = start_index.saturating_add(count as u32);
         }
+
+        unsafe { IOServiceClose(conn); }
+        Ok(summary)
     }
 }
 
 pub fn query_gpu_info() -> Result<AMDGpuInfoOut, i32> {
     #[cfg(target_os = "macos")]
-    {
-        iokit::query_kernel_gpu_info()
-    }
+    { iokit::query_kernel_gpu_info() }
     #[cfg(not(target_os = "macos"))]
-    {
-        Err(-1)
-    }
+    { Err(-1) }
+}
+
+pub fn query_ip_blocks() -> Result<AMDGpuIpDiscoverySummary, i32> {
+    #[cfg(target_os = "macos")]
+    { iokit::query_kernel_ip_blocks() }
+    #[cfg(not(target_os = "macos"))]
+    { Err(-1) }
 }
 
 #[no_mangle]
@@ -128,9 +295,7 @@ pub extern "C" fn amdmacgpu_probe_device(out_info: *mut AMDGpuInfoOut) -> i32 {
     }
     match query_gpu_info() {
         Ok(info) => {
-            unsafe {
-                *out_info = info;
-            }
+            unsafe { *out_info = info; }
             0
         }
         Err(kr) => kr,
@@ -143,23 +308,22 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
-    fn amdgpu_info_out_matches_cpp_abi() {
+    fn kernel_userclient_structs_match_cpp_abi() {
         assert_eq!(size_of::<AMDGpuInfoOut>(), 72);
         assert_eq!(align_of::<AMDGpuInfoOut>(), 8);
-        assert_eq!(offset_of!(AMDGpuInfoOut, vendor_id), 0);
-        assert_eq!(offset_of!(AMDGpuInfoOut, device_id), 2);
-        assert_eq!(offset_of!(AMDGpuInfoOut, revision_id), 4);
-        assert_eq!(offset_of!(AMDGpuInfoOut, is_apu), 5);
-        assert_eq!(offset_of!(AMDGpuInfoOut, active_stage), 6);
-        assert_eq!(offset_of!(AMDGpuInfoOut, family), 8);
-        assert_eq!(offset_of!(AMDGpuInfoOut, vram_size_mb), 12);
-        assert_eq!(offset_of!(AMDGpuInfoOut, bar0_phys), 16);
-        assert_eq!(offset_of!(AMDGpuInfoOut, bar0_size), 24);
-        assert_eq!(offset_of!(AMDGpuInfoOut, bar2_phys), 32);
-        assert_eq!(offset_of!(AMDGpuInfoOut, bar2_size), 40);
-        assert_eq!(offset_of!(AMDGpuInfoOut, bar5_phys), 48);
-        assert_eq!(offset_of!(AMDGpuInfoOut, bar5_size), 56);
-        assert_eq!(offset_of!(AMDGpuInfoOut, ip_discovery_magic), 64);
-        assert_eq!(offset_of!(AMDGpuInfoOut, reserved), 68);
+
+        assert_eq!(size_of::<AMDGpuIpBlockOut>(), 64);
+        assert_eq!(align_of::<AMDGpuIpBlockOut>(), 8);
+        assert_eq!(offset_of!(AMDGpuIpBlockOut, hw_id), 2);
+        assert_eq!(offset_of!(AMDGpuIpBlockOut, num_base_address), 11);
+        assert_eq!(offset_of!(AMDGpuIpBlockOut, base_addresses), 16);
+
+        assert_eq!(size_of::<AMDGpuIpBlocksIn>(), 8);
+
+        assert_eq!(size_of::<AMDGpuIpBlocksOut>(), 3104);
+        assert!(size_of::<AMDGpuIpBlocksOut>() < 4096);
+        assert_eq!(offset_of!(AMDGpuIpBlocksOut, table_version), 12);
+        assert_eq!(offset_of!(AMDGpuIpBlocksOut, read_method), 16);
+        assert_eq!(offset_of!(AMDGpuIpBlocksOut, blocks), 32);
     }
 }

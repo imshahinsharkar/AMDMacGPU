@@ -1,11 +1,18 @@
-      - name: Test and build Rust userspace bridge & amdgpu-probe CLI
+      - name: Run C++ IP Discovery host unit tests
+        run: |
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
+          /tmp/ip_discovery_test
+
+      - name: Test and build Rust userspace bridge & amdgpu-probe CLI (x86_64)
         working-directory: userspace/metal-bundle
         run: |
           cargo test
-          cargo build --release --bin amdgpu-probe
+          rustup target add x86_64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin --bin amdgpu-probe
+          file target/x86_64-apple-darwin/release/amdgpu-probe
 
       - name: Upload amdgpu-probe CLI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: amdgpu-probe-macos
-          path: userspace/metal-bundle/target/release/amdgpu-probe
+          name: amdgpu-probe-macos-x86_64
+          path: userspace/metal-bundle/target/x86_64-apple-darwin/release/amdgpu-probe

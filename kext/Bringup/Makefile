@@ -30,8 +30,8 @@ all: $(MACOS_DIR)/$(KEXT_NAME) audit
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/AMDGPUBringup.o: AMDGPUBringup.cpp AMDGPUBringup.hpp AMDGPUDeviceTable.hpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(BUILD_DIR)/AMDGPUBringup.o: AMDGPUBringup.cpp AMDGPUBringup.hpp AMDGPUDeviceTable.hpp AMDGPUIPDiscovery.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@	
 
 $(BUILD_DIR)/kmod_info.o: kmod_info.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

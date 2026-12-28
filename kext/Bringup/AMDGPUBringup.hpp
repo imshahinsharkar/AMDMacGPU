@@ -8,6 +8,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "AMDGPUDeviceTable.hpp"
+#include "AMDGPUIPDiscovery.hpp"
 
 class AMDGPUBringup : public IOService {
     OSDeclareDefaultStructors(AMDGPUBringup)
@@ -20,17 +21,23 @@ public:
     void       free() override;
 
     void       fillGpuInfo(AMDGpuInfoOut *out) const;
+    void       fillIpBlocks(uint32_t startIndex, AMDGpuIpBlocksOut *out) const;
 
 private:
-    IOPCIDevice *fPciDev    = nullptr;
-    IOMemoryMap *fMmioMap   = nullptr;
-    volatile uint32_t *fMmioBase = nullptr;
+    IOPCIDevice *fPciDev          = nullptr;
+    IOMemoryMap *fMmioMap         = nullptr;
+    volatile uint32_t *fMmioBase  = nullptr;
 
-    uint32_t fStage = 0;
+    uint32_t fStage               = 0;
     AMDGpuInfoOut fInfo {};
+    AMDGpuIpDiscoveryResult fIpDiscovery {};
 
     const AMDGpuDeviceEntry *lookupDevice(uint16_t devId) const;
     uint32_t readMmio32(uint32_t dwordReg) const;
+    void     writeMmio32(uint32_t dwordReg, uint32_t value) const;
+    bool     readVramIndirect(uint64_t vramByteOffset, uint8_t *dst, size_t byteLen) const;
+    bool     readIpDiscoveryBlob(uint64_t vramRelOffset, uint8_t *dst, size_t byteLen, uint8_t *methodOut);
+
     void     recordBarGeometry();
     void     probeStage1Mmio();
     void     probeStage2IpDiscovery();
@@ -56,6 +63,7 @@ private:
     static IOReturn sGetGpuInfo(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sAllocBoStub(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sSubmitCsStub(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sGetIpBlocks(OSObject *target, void *ref, IOExternalMethodArguments *args);
 };
 
 #endif // AMDGPU_BRINGUP_HPP

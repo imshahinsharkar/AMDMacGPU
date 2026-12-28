@@ -154,10 +154,11 @@ fn translates_and_validates_compute_and_vertex_air() {
     let device = build_device();
     let metallib = compile_metal_to_metallib(&fixture_dir().join("smoke_shaders.metal"), "smoke");
 
-    let library = Library::from_air(&metallib).expect("Library::from_air should parse .metallib");
-    let fn_names: Vec<&str> = library.functions().iter().map(|f| f.name.as_str()).collect();
+    let library = Library::parse(&metallib).expect("Library::parse should parse .metallib");
+    let fn_names: Vec<String> = library.functions().map(|f| f.name.to_string()).collect();
     assert!(
-        fn_names.contains(&"vector_add_f32") && fn_names.contains(&"null_raster_vertex"),
+        fn_names.iter().any(|n| n == "vector_add_f32")
+            && fn_names.iter().any(|n| n == "null_raster_vertex"),
         "expected both fixtures in metallib, got {fn_names:?}"
     );
 
@@ -204,13 +205,24 @@ fn translates_and_validates_compute_and_vertex_air() {
         .compile_render_pipeline(&render_desc, &budget)
         .expect("compile_render_pipeline should succeed for rasterization-disabled vertex shader");
 
-    assert!(render_pipeline.vertex.stats.blocks > 0);
-    validate_spirv_words(&render_pipeline.vertex.spirv, "null_raster_vertex");
+    let vertex_stage = render_pipeline
+        .stages
+        .first()
+        .expect("render pipeline should contain a compiled vertex stage");
+    assert!(vertex_stage.stats.blocks > 0);
+    println!(
+        "null_raster_vertex: {} blocks, {} instructions",
+        vertex_stage.stats.blocks, vertex_stage.stats.instructions
+    );
+    validate_spirv_words(&vertex_stage.spirv, "null_raster_vertex");
 }
 
 #[test]
 fn refuses_profile_missing_buffer_device_address() {
-    let broken_json = load_profile_json().replace("\"bufferDeviceAddress\": true", "\"bufferDeviceAddress\": false");
+    let broken_json = load_profile_json().replace(
+        "\"bufferDeviceAddress\": true",
+        "\"bufferDeviceAddress\": false",
+    );
     let parsed = DeviceDescription::from_khronos_json(&broken_json, None);
     let device_result = parsed.and_then(Device::from_queries);
 

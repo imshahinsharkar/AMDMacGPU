@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use amdmacgpu_metal_bridge::{
-    hw_id_name, query_gpu_info, query_ip_blocks, AMDGpuInfoOut, AMDGpuIpBlockOut,
-    AMDGpuIpDiscoverySummary, IP_DISCOVERY_SIGNATURE,
+    hw_id_name, query_fw_status, query_gpu_info, query_ip_blocks, AMDGpuFwStatusOut, AMDGpuInfoOut,
+    AMDGpuIpBlockOut, AMDGpuIpDiscoverySummary, IP_DISCOVERY_SIGNATURE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,12 +17,16 @@ struct ProbeSnapshot {
     gpu_info: AMDGpuInfoOut,
     #[serde(default)]
     ip_discovery: Option<AMDGpuIpDiscoverySummary>,
+    #[serde(default)]
+    fw_status: Option<AMDGpuFwStatusOut>,
 }
 
 #[derive(Debug, Deserialize)]
 struct LinuxCaptureReport {
     #[serde(default)]
     gpus: Vec<LinuxGpuEntry>,
+    #[serde(default)]
+    amdgpu_dmesg: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,7 +139,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
 fn print_usage() {
     println!(
         "\
-amdgpu-probe - Query AMDGPUBringupUserClient (GetGpuInfo + GetIpBlocks) and diff vs Linux capture
+amdgpu-probe - Query AMDGPUBringupUserClient (GetGpuInfo + GetIpBlocks + GetFwStatus) and diff vs Linux capture
 
 USAGE:
     amdgpu-probe [OPTIONS]
@@ -143,7 +147,7 @@ USAGE:
 OPTIONS:
     --diff <FILE>       Diff live telemetry & IP blocks against amdgpu_linux_capture.json
     --gpu-index <N>     Select GPU index in Linux capture (default: auto-match PCI ID)
-    --json              Output live macOS snapshot (gpu_info + ip_discovery) as JSON
+    --json              Output live macOS snapshot (gpu_info + ip_discovery + fw_status) as JSON
     --from-json <FILE>  Load macOS telemetry from a saved JSON snapshot (offline diffing)
     -h, --help          Show this help message"
     );
@@ -282,6 +286,73 @@ fn print_telemetry(info: &AMDGpuInfoOut, ip: Option<&AMDGpuIpDiscoverySummary>) 
                     b.base_addresses[0]
                 );
             }
+        }
+    }
+}
+
+fn print_fw_status(fw: Option<&AMDGpuFwStatusOut>, active_stage: u16) {
+    println!("\n=== PSP (MP0) & SMU (MP1) Firmware Status ===");
+    let Some(fw) = fw.filter(|f| f.probed()) else {
+        if active_stage < 3 {
+            println!("Not probed (boot with amdgpu_stage=3 to enable read-only SMN/PSP/SMU probe)");
+        } else {
+            println!("Unavailable (kSelectorGetFwStatus not supported by loaded kext)");
+        }
+        return;
+    };
+
+    println!(
+        "Resolved IPs     : NBIF v{}.{} (PCIE_INDEX2=0x{:04x}, DATA2=0x{:04x}) | MP0 v{}.{} (base=0x{:x}) | MP1 v{}.{} (base=0x{:x})",
+        fw.nbif_major, fw.nbif_minor, fw.pcie_index2_reg, fw.pcie_data2_reg,
+        fw.mp0_major, fw.mp0_minor, fw.mp0_base_dword,
+        fw.mp1_major, fw.mp1_minor, fw.mp1_base_dword
+    );
+    println!(
+        "PSP (MP0)        : BootloaderReady={} | SosAlive={} | C2P33=0x{:08x} C2P35=0x{:08x} C2P81=0x{:08x}",
+        fw.psp_bootloader_ready(),
+        fw.psp_sos_alive(),
+        fw.mp0_c2p_msg_33,
+        fw.mp0_c2p_msg_35,
+        fw.mp0_c2p_msg_81
+    );
+
+    let smn_mode = if fw.smn_attempted() {
+        format!(
+            "FW_FLAGS(0x{:08x})=0x{:08x} [intr_en={}] | PUB_CTRL(0x{:08x})=0x{:08x} [reset={}]",
+            fw.smn_mp1_fw_flags_addr,
+            fw.smn_mp1_fw_flags,
+            fw.smu_interrupts_enabled(),
+            fw.smn_mp1_pub_ctrl_addr,
+            fw.smn_mp1_pub_ctrl,
+            fw.smu_in_reset()
+        )
+    } else if fw.smn_skipped_apu() {
+        "skipped on APU (pass amdgpu_allow_apu_smn=1 to opt in)".to_string()
+    } else {
+        "not attempted".to_string()
+    };
+
+    println!(
+        "SMU (MP1)        : RespReady={} (C2P90=0x{:08x}, C2P82=0x{:08x})",
+        fw.smu_response_ready(),
+        fw.mp1_c2p_msg_90,
+        fw.mp1_c2p_msg_82
+    );
+    println!("SMU SMN          : {smn_mode}");
+}
+
+fn print_linux_dmesg_fw_reference(lines: &[String]) {
+    let relevant: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.contains("PSP") || l.contains("SMU") || l.contains("firmware"))
+        .take(6)
+        .collect();
+
+    if !relevant.is_empty() {
+        println!("\n=== Linux dmesg PSP/SMU Reference ===");
+        for line in relevant {
+            println!("  {line}");
         }
     }
 }
@@ -539,7 +610,7 @@ fn load_snapshot(path: &PathBuf) -> Result<ProbeSnapshot, String> {
     // Backward compatibility with M0 snapshots containing bare AMDGpuInfoOut
     let info = serde_json::from_str::<AMDGpuInfoOut>(&raw)
         .map_err(|e| format!("invalid macOS telemetry JSON {}: {e}", path.display()))?;
-    Ok(ProbeSnapshot { gpu_info: info, ip_discovery: None })
+    Ok(ProbeSnapshot { gpu_info: info, ip_discovery: None, fw_status: None })
 }
 
 fn main() -> ExitCode {
@@ -573,7 +644,8 @@ fn main() -> ExitCode {
             }
         };
         let ip_discovery = query_ip_blocks().ok();
-        ProbeSnapshot { gpu_info, ip_discovery }
+        let fw_status = query_fw_status().ok();
+        ProbeSnapshot { gpu_info, ip_discovery, fw_status }
     };
 
     if args.as_json {
@@ -586,6 +658,7 @@ fn main() -> ExitCode {
         }
     } else {
         print_telemetry(&snapshot.gpu_info, snapshot.ip_discovery.as_ref());
+        print_fw_status(snapshot.fw_status.as_ref(), snapshot.gpu_info.active_stage);
     }
 
     if let Some(ref diff_path) = args.diff_path {
@@ -612,7 +685,9 @@ fn main() -> ExitCode {
         };
 
         let rows = diff_telemetry(&snapshot.gpu_info, snapshot.ip_discovery.as_ref(), linux_gpu);
-        if !print_diff_table(&rows, linux_gpu) {
+        let ok = print_diff_table(&rows, linux_gpu);
+        print_linux_dmesg_fw_reference(&report.amdgpu_dmesg);
+        if !ok {
             return ExitCode::FAILURE;
         }
     }

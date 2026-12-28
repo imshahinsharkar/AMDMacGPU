@@ -21,10 +21,12 @@ jobs:
           repository: acidanthera/MacKernelSDK
           path: MacKernelSDK
 
-      - name: Run C++ IP Discovery host unit tests
+      - name: Run C++ host unit tests (IP Discovery + SMN/FW Status)
         run: |
           clang++ -std=c++17 -Wall -Wextra -Werror tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
           /tmp/ip_discovery_test
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/smn_status_test.cpp -o /tmp/smn_status_test
+          /tmp/smn_status_test
 
       - name: Build AMDGPUBringup.kext
         run: |

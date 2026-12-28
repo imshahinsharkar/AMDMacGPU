@@ -14,7 +14,9 @@ bool AMDGPUBringup::init(OSDictionary *dict) {
     if (!super::init(dict)) return false;
     bzero(&fInfo, sizeof(fInfo));
     bzero(&fIpDiscovery, sizeof(fIpDiscovery));
-    return true;
+    bzero(&fFwStatus, sizeof(fFwStatus));
+    fSmnLock = IOLockAlloc();
+    return fSmnLock != nullptr;
 }
 
 const AMDGpuDeviceEntry *AMDGPUBringup::lookupDevice(uint16_t devId) const {
@@ -70,12 +72,18 @@ bool AMDGPUBringup::start(IOService *provider) {
         probeStage2IpDiscovery();
     }
 
+    // Stage 3 (opt-in): read-only SMN + MMIO PSP/SMU firmware status probe
+    if (fStage >= 3) {
+        probeStage3FwStatus();
+    }
+
     publishTelemetry();
     registerService();
 
-    IOLog("AMDGPUBringup: dev=0x%04x rev=0x%02x stage=%u vram=%uMB ipMagic=0x%08x ipBlocks=%u method=%u\n",
+    IOLog("AMDGPUBringup: dev=0x%04x rev=0x%02x stage=%u vram=%uMB ipMagic=0x%08x ipBlocks=%u method=%u fwFlags=0x%08x\n",
           fInfo.deviceId, fInfo.revisionId, fStage, fInfo.vramSizeMB,
-          fInfo.ipDiscoveryMagic, fIpDiscovery.totalBlocks, fIpDiscovery.readMethod);
+          fInfo.ipDiscoveryMagic, fIpDiscovery.totalBlocks, fIpDiscovery.readMethod,
+          fFwStatus.probeFlags);
     return true;
 }
 
@@ -105,6 +113,24 @@ void AMDGPUBringup::writeMmio32(uint32_t dwordReg, uint32_t value) const {
     const uint64_t byteOffset = static_cast<uint64_t>(dwordReg) * 4ULL;
     if (byteOffset + 4 > fMmioMap->getLength()) return;
     fMmioBase[dwordReg] = value;
+}
+
+uint32_t AMDGPUBringup::readSmn32(uint32_t smnByteAddr) const {
+    if (!fMmioBase || !fMmioMap || !fSmnLock) return 0xFFFFFFFFu;
+    if (fFwStatus.pcieIndex2Reg == 0 || fFwStatus.pcieData2Reg == 0) return 0xFFFFFFFFu;
+
+    const uint64_t idxByte  = static_cast<uint64_t>(fFwStatus.pcieIndex2Reg) * 4ULL;
+    const uint64_t dataByte = static_cast<uint64_t>(fFwStatus.pcieData2Reg) * 4ULL;
+    const uint64_t mmioLen  = fMmioMap->getLength();
+    if (idxByte + 4 > mmioLen || dataByte + 4 > mmioLen) {
+        return 0xFFFFFFFFu;
+    }
+
+    IOLockLock(fSmnLock);
+    writeMmio32(fFwStatus.pcieIndex2Reg, smnByteAddr);
+    const uint32_t val = readMmio32(fFwStatus.pcieData2Reg);
+    IOLockUnlock(fSmnLock);
+    return val;
 }
 
 bool AMDGPUBringup::readVramIndirect(uint64_t vramByteOffset, uint8_t *dst, size_t byteLen) const {
@@ -227,6 +253,48 @@ void AMDGPUBringup::probeStage2IpDiscovery() {
     setProperty("IPDiscoveryMatched", fInfo.ipDiscoveryMagic == kIpDiscoverySignature);
 }
 
+void AMDGPUBringup::probeStage3FwStatus() {
+    amdgpuInitFwStatusLayout(&fIpDiscovery,
+                             static_cast<AMDGpuFamily>(fInfo.family),
+                             fStage,
+                             &fFwStatus);
+    fFwStatus.probeFlags |= kFwFlagProbed;
+
+    if (!fMmioBase || !fMmioMap) {
+        setProperty("Stage3Error", "BAR5 MMIO not mapped; cannot read PSP/SMU status");
+        return;
+    }
+    fFwStatus.probeFlags |= kFwFlagMmioAvailable;
+
+    // 1. Read-only MP0 (PSP) MMIO status registers if IP Discovery supplied MP0 base
+    if (fFwStatus.mp0Major != 0) {
+        fFwStatus.mp0C2pMsg33 = readMmio32(fFwStatus.mp0BaseDword + kMp0C2pMsg33Offset);
+        fFwStatus.mp0C2pMsg35 = readMmio32(fFwStatus.mp0BaseDword + kMp0C2pMsg35Offset);
+        fFwStatus.mp0C2pMsg81 = readMmio32(fFwStatus.mp0BaseDword + kMp0C2pMsg81Offset);
+    }
+
+    // 2. Read-only MP1 (SMU) MMIO response registers if IP Discovery supplied MP1 base
+    if (fFwStatus.mp1Major != 0) {
+        fFwStatus.mp1C2pMsg82 = readMmio32(fFwStatus.mp1BaseDword + kMp1C2pMsg82Offset);
+        fFwStatus.mp1C2pMsg90 = readMmio32(fFwStatus.mp1BaseDword + kMp1C2pMsg90Offset);
+    }
+
+    // 3. Read-only SMN probe via NBIF PCIE_INDEX2/PCIE_DATA2
+    //    Skipped by default on APUs unless amdgpu_allow_apu_smn=1 is set.
+    uint32_t allowApuSmn = 0;
+    PE_parse_boot_argn("amdgpu_allow_apu_smn", &allowApuSmn, sizeof(allowApuSmn));
+
+    if (fInfo.isApu != 0 && allowApuSmn == 0) {
+        fFwStatus.probeFlags |= kFwFlagSmnSkippedApu;
+    } else {
+        fFwStatus.probeFlags |= kFwFlagSmnAttempted;
+        fFwStatus.smnMp1FwFlags = readSmn32(fFwStatus.smnMp1FwFlagsAddr);
+        fFwStatus.smnMp1PubCtrl = readSmn32(fFwStatus.smnMp1PubCtrlAddr);
+    }
+
+    amdgpuDecodeFwStatusFlags(&fFwStatus);
+}
+
 void AMDGPUBringup::publishTelemetry() {
     const auto *entry = lookupDevice(fInfo.deviceId);
     setProperty("GPUCodename", entry ? entry->codename : "Unknown AMD GPU");
@@ -265,6 +333,20 @@ void AMDGPUBringup::publishTelemetry() {
                  b.major, b.minor, b.revision, static_cast<unsigned long long>(b.baseAddresses[0]));
         setProperty(keyBuf, valBuf);
     }
+
+    // Publish Stage 3 PSP/SMU firmware telemetry when probed
+    if (fFwStatus.probeFlags & kFwFlagProbed) {
+        setProperty("FwProbeFlags", static_cast<uint64_t>(fFwStatus.probeFlags), 32);
+        setProperty("PSP_C2PMSG_33", static_cast<uint64_t>(fFwStatus.mp0C2pMsg33), 32);
+        setProperty("PSP_C2PMSG_35", static_cast<uint64_t>(fFwStatus.mp0C2pMsg35), 32);
+        setProperty("PSP_C2PMSG_81", static_cast<uint64_t>(fFwStatus.mp0C2pMsg81), 32);
+        setProperty("PSP_BootloaderReady", (fFwStatus.probeFlags & kFwFlagPspBootloaderReady) != 0);
+        setProperty("PSP_SosAlive", (fFwStatus.probeFlags & kFwFlagPspSosAlive) != 0);
+        setProperty("SMU_C2PMSG_90", static_cast<uint64_t>(fFwStatus.mp1C2pMsg90), 32);
+        setProperty("SMU_MP1_FW_FLAGS", static_cast<uint64_t>(fFwStatus.smnMp1FwFlags), 32);
+        setProperty("SMU_InterruptsEnabled", (fFwStatus.probeFlags & kFwFlagSmuFwInterruptsEn) != 0);
+        setProperty("SMU_ResponseReady", (fFwStatus.probeFlags & kFwFlagSmuResponseReady) != 0);
+    }
 }
 
 void AMDGPUBringup::fillGpuInfo(AMDGpuInfoOut *out) const {
@@ -298,6 +380,10 @@ void AMDGPUBringup::fillIpBlocks(uint32_t startIndex, AMDGpuIpBlocksOut *out) co
     }
 }
 
+void AMDGPUBringup::fillFwStatus(AMDGpuFwStatusOut *out) const {
+    if (out) *out = fFwStatus;
+}
+
 void AMDGPUBringup::stop(IOService *provider) {
     if (fMmioMap) {
         fMmioMap->release();
@@ -308,6 +394,10 @@ void AMDGPUBringup::stop(IOService *provider) {
 }
 
 void AMDGPUBringup::free() {
+    if (fSmnLock) {
+        IOLockFree(fSmnLock);
+        fSmnLock = nullptr;
+    }
     super::free();
 }
 
@@ -370,6 +460,17 @@ IOReturn AMDGPUBringupUserClient::sGetIpBlocks(OSObject *target, void *, IOExter
     return kIOReturnSuccess;
 }
 
+IOReturn AMDGPUBringupUserClient::sGetFwStatus(OSObject *target, void *, IOExternalMethodArguments *args) {
+    auto *self = static_cast<AMDGPUBringupUserClient *>(target);
+    if (!self || !self->fProvider || !args->structureOutput ||
+        args->structureOutputSize < sizeof(AMDGpuFwStatusOut)) {
+        return kIOReturnBadArgument;
+    }
+    self->fProvider->fillFwStatus(static_cast<AMDGpuFwStatusOut *>(args->structureOutput));
+    args->structureOutputSize = sizeof(AMDGpuFwStatusOut);
+    return kIOReturnSuccess;
+}
+
 IOReturn AMDGPUBringupUserClient::externalMethod(uint32_t selector,
                                                  IOExternalMethodArguments *arguments,
                                                  IOExternalMethodDispatch *dispatch,
@@ -380,6 +481,7 @@ IOReturn AMDGPUBringupUserClient::externalMethod(uint32_t selector,
         { sAllocBoStub,  0, kIOUCVariableStructureSize, 0, kIOUCVariableStructureSize },
         { sSubmitCsStub, 0, kIOUCVariableStructureSize, 0, kIOUCVariableStructureSize },
         { sGetIpBlocks,  0, sizeof(AMDGpuIpBlocksIn),   0, sizeof(AMDGpuIpBlocksOut)  },
+        { sGetFwStatus,  0, 0,                          0, sizeof(AMDGpuFwStatusOut)  },
     };
 
     if (selector >= kSelectorCount) return kIOReturnBadArgument;

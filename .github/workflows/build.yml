@@ -21,7 +21,7 @@ jobs:
           repository: acidanthera/MacKernelSDK
           path: MacKernelSDK
 
-      - name: Run C++ host unit tests (IP Discovery + SMN/FW Status + BO Allocator)
+      - name: Run C++ host unit tests (IP Discovery + SMN/FW + Allocator + PM4 Ring)
         run: |
           clang++ -std=c++17 -Wall -Wextra -Werror tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
           /tmp/ip_discovery_test
@@ -29,6 +29,8 @@ jobs:
           /tmp/smn_status_test
           clang++ -std=c++17 -Wall -Wextra -Werror tests/allocator_test.cpp -o /tmp/allocator_test
           /tmp/allocator_test
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/pm4_ring_test.cpp -o /tmp/pm4_ring_test
+          /tmp/pm4_ring_test
 
       - name: Build AMDGPUBringup.kext
         run: |

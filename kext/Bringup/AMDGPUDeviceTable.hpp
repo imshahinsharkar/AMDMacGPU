@@ -55,6 +55,12 @@ static constexpr uint64_t kGartDefaultApertureSize   = 128ULL * 1024ULL * 1024UL
 static constexpr uint64_t kMaxSingleBoSizeBytes      = 64ULL * 1024ULL * 1024ULL;  // 64 MiB safety cap per BO
 static constexpr uint32_t kMaxActiveBos              = 128;
 
+// Milestone 3: PM4 Ring & Fence constants
+static constexpr uint32_t kRingIdGfx0                = 0u;
+static constexpr uint32_t kGfxRingSizeBytes          = 64u * 1024u;        // 64 KiB ring buffer
+static constexpr uint32_t kGfxRingSizeDwords         = kGfxRingSizeBytes / 4u; // 16384 dwords (power of 2)
+static constexpr uint32_t kMaxFenceWaitTimeoutMs     = 5000u;
+
 enum AMDGpuFamily : uint32_t {
     kFamilyUnknown = 0,
     kFamilyGfx9Apu = 1, // Vega APUs (Raven / Renoir / Cezanne / Barcelo)
@@ -92,12 +98,14 @@ static constexpr AMDGpuDeviceEntry kKnownDevices[] = {
 enum AMDGpuUserClientSelector : uint32_t {
     kSelectorGetGpuInfo   = 0,
     kSelectorAllocBo      = 1,
-    kSelectorSubmitCsStub = 2,
+    kSelectorSubmitCs     = 2,
     kSelectorGetIpBlocks  = 3,
     kSelectorGetFwStatus  = 4,
     kSelectorFreeBo       = 5,
     kSelectorGetMemStats  = 6,
-    kSelectorCount        = 7,
+    kSelectorWaitFence    = 7,
+    kSelectorGetRingStats = 8,
+    kSelectorCount        = 9,
 };
 
 enum AMDGpuFwProbeFlags : uint32_t {
@@ -121,6 +129,20 @@ enum AMDGpuBoFlags : uint32_t {
     kBoFlagCpuAccess = 1u << 0, // Request CPU mappability via IOConnectMapMemory64
     kBoFlagZeroInit  = 1u << 1, // Zero-initialize backing memory on allocation
     kBoFlagMappable  = 1u << 8, // Output flag: handle can be passed to IOConnectMapMemory64
+};
+
+enum AMDGpuCsFlags : uint32_t {
+    kCsFlagUseReleaseMem      = 1u << 0, // Input: emit PACKET3_RELEASE_MEM instead of PACKET3_WRITE_DATA
+    kCsFlagDryRunOnly         = 1u << 1, // Input: force staging completion even if hw doorbell is active
+    kCsOutFlagDryRunCompleted = 1u << 8, // Output: fence completed in dry-run/staging mode
+    kCsOutFlagDoorbellRung    = 1u << 9, // Output: 64-bit BAR2 doorbell was written
+    kCsOutFlagUsedReleaseMem  = 1u << 10, // Output: PACKET3_RELEASE_MEM was emitted for fence
+};
+
+enum AMDGpuRingFlags : uint32_t {
+    kRingFlagReady      = 1u << 0,
+    kRingFlagDryRunMode = 1u << 1,
+    kRingFlagHwDoorbell = 1u << 2,
 };
 
 struct AMDGpuInfoOut {
@@ -237,6 +259,52 @@ struct AMDGpuMemStatsOut {
     uint32_t activeGartPtes;
 };
 
+struct AMDGpuSubmitCsIn {
+    uint32_t ringId;
+    uint32_t ibBoHandle;
+    uint32_t ibByteOffset;
+    uint32_t ibDwordCount;
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+struct AMDGpuSubmitCsOut {
+    uint64_t fenceSeq;
+    uint64_t ringWptrBefore;
+    uint64_t ringWptrAfter;
+    uint32_t dwordsEmitted;
+    uint32_t submitFlags;
+};
+
+struct AMDGpuWaitFenceIn {
+    uint64_t fenceSeq;
+    uint32_t ringId;
+    uint32_t timeoutMs;
+};
+
+struct AMDGpuWaitFenceOut {
+    uint64_t completedSeq;
+    uint32_t signaled;
+    uint32_t elapsedUs;
+    uint32_t statusFlags;
+    uint32_t reserved;
+};
+
+struct AMDGpuRingStatsOut {
+    uint32_t ringReady;
+    uint32_t ringFlags;
+    uint32_t ringSizeDwords;
+    uint32_t doorbellDwordOffset;
+    uint64_t ringGpuAddr;
+    uint64_t ringPhysAddr;
+    uint64_t wbGpuAddr;
+    uint64_t wbPhysAddr;
+    uint64_t wptrDwords;
+    uint64_t rptrDwords;
+    uint64_t lastSubmittedFence;
+    uint64_t lastCompletedFence;
+};
+
 static_assert(sizeof(AMDGpuInfoOut) == 72, "AMDGpuInfoOut ABI size mismatch");
 static_assert(sizeof(AMDGpuIpBlockOut) == 64, "AMDGpuIpBlockOut ABI size mismatch");
 static_assert(sizeof(AMDGpuIpBlocksIn) == 8, "AMDGpuIpBlocksIn ABI size mismatch");
@@ -247,6 +315,11 @@ static_assert(sizeof(AMDGpuAllocBoIn) == 16, "AMDGpuAllocBoIn ABI size mismatch"
 static_assert(sizeof(AMDGpuAllocBoOut) == 40, "AMDGpuAllocBoOut ABI size mismatch");
 static_assert(sizeof(AMDGpuFreeBoIn) == 8, "AMDGpuFreeBoIn ABI size mismatch");
 static_assert(sizeof(AMDGpuMemStatsOut) == 72, "AMDGpuMemStatsOut ABI size mismatch");
+static_assert(sizeof(AMDGpuSubmitCsIn) == 24, "AMDGpuSubmitCsIn ABI size mismatch");
+static_assert(sizeof(AMDGpuSubmitCsOut) == 32, "AMDGpuSubmitCsOut ABI size mismatch");
+static_assert(sizeof(AMDGpuWaitFenceIn) == 16, "AMDGpuWaitFenceIn ABI size mismatch");
+static_assert(sizeof(AMDGpuWaitFenceOut) == 24, "AMDGpuWaitFenceOut ABI size mismatch");
+static_assert(sizeof(AMDGpuRingStatsOut) == 80, "AMDGpuRingStatsOut ABI size mismatch");
 
 static inline const char *amdgpuHwIdName(uint16_t hwId) {
     switch (hwId) {

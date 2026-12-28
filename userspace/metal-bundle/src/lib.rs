@@ -4,14 +4,17 @@
 use serde::{Deserialize, Serialize};
 
 pub const IP_DISCOVERY_SIGNATURE: u32 = 0x2821_1407;
+pub const PM4_NOP_PACKET: u32 = 0xFFFF_1000;
 
 pub const KSELECTOR_GET_GPU_INFO: u32 = 0;
 pub const KSELECTOR_ALLOC_BO: u32 = 1;
-pub const KSELECTOR_SUBMIT_CS_STUB: u32 = 2;
+pub const KSELECTOR_SUBMIT_CS: u32 = 2;
 pub const KSELECTOR_GET_IP_BLOCKS: u32 = 3;
 pub const KSELECTOR_GET_FW_STATUS: u32 = 4;
 pub const KSELECTOR_FREE_BO: u32 = 5;
 pub const KSELECTOR_GET_MEM_STATS: u32 = 6;
+pub const KSELECTOR_WAIT_FENCE: u32 = 7;
+pub const KSELECTOR_GET_RING_STATS: u32 = 8;
 
 pub const MAX_IP_BASE_ADDRESSES: usize = 6;
 pub const MAX_IP_BLOCKS_PER_CALL: usize = 48;
@@ -32,6 +35,18 @@ pub const BO_DOMAIN_VRAM: u32 = 2;
 pub const BO_FLAG_CPU_ACCESS: u32 = 1 << 0;
 pub const BO_FLAG_ZERO_INIT: u32 = 1 << 1;
 pub const BO_FLAG_MAPPABLE: u32 = 1 << 8;
+
+pub const RING_ID_GFX0: u32 = 0;
+
+pub const CS_FLAG_USE_RELEASE_MEM: u32 = 1 << 0;
+pub const CS_FLAG_DRY_RUN_ONLY: u32 = 1 << 1;
+pub const CS_OUT_FLAG_DRY_RUN_COMPLETED: u32 = 1 << 8;
+pub const CS_OUT_FLAG_DOORBELL_RUNG: u32 = 1 << 9;
+pub const CS_OUT_FLAG_USED_RELEASE_MEM: u32 = 1 << 10;
+
+pub const RING_FLAG_READY: u32 = 1 << 0;
+pub const RING_FLAG_DRY_RUN_MODE: u32 = 1 << 1;
+pub const RING_FLAG_HW_DOORBELL: u32 = 1 << 2;
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +199,62 @@ pub struct AMDGpuMemStatsOut {
     pub active_gart_ptes: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AMDGpuSubmitCsIn {
+    pub ring_id: u32,
+    pub ib_bo_handle: u32,
+    pub ib_byte_offset: u32,
+    pub ib_dword_count: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AMDGpuSubmitCsOut {
+    pub fence_seq: u64,
+    pub ring_wptr_before: u64,
+    pub ring_wptr_after: u64,
+    pub dwords_emitted: u32,
+    pub submit_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AMDGpuWaitFenceIn {
+    pub fence_seq: u64,
+    pub ring_id: u32,
+    pub timeout_ms: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AMDGpuWaitFenceOut {
+    pub completed_seq: u64,
+    pub signaled: u32,
+    pub elapsed_us: u32,
+    pub status_flags: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AMDGpuRingStatsOut {
+    pub ring_ready: u32,
+    pub ring_flags: u32,
+    pub ring_size_dwords: u32,
+    pub doorbell_dword_offset: u32,
+    pub ring_gpu_addr: u64,
+    pub ring_phys_addr: u64,
+    pub wb_gpu_addr: u64,
+    pub wb_phys_addr: u64,
+    pub wptr_dwords: u64,
+    pub rptr_dwords: u64,
+    pub last_submitted_fence: u64,
+    pub last_completed_fence: u64,
+}
+
 impl AMDGpuFwStatusOut {
     pub fn probed(&self) -> bool { (self.probe_flags & FW_FLAG_PROBED) != 0 }
     pub fn smn_attempted(&self) -> bool { (self.probe_flags & FW_FLAG_SMN_ATTEMPTED) != 0 }
@@ -193,6 +264,18 @@ impl AMDGpuFwStatusOut {
     pub fn smu_interrupts_enabled(&self) -> bool { (self.probe_flags & FW_FLAG_SMU_FW_INTERRUPTS_EN) != 0 }
     pub fn smu_response_ready(&self) -> bool { (self.probe_flags & FW_FLAG_SMU_RESPONSE_READY) != 0 }
     pub fn smu_in_reset(&self) -> bool { (self.probe_flags & FW_FLAG_SMU_IN_RESET) != 0 }
+}
+
+impl AMDGpuRingStatsOut {
+    pub fn mode_name(&self) -> &'static str {
+        if (self.ring_flags & RING_FLAG_HW_DOORBELL) != 0 {
+            "hw-doorbell"
+        } else if (self.ring_flags & RING_FLAG_DRY_RUN_MODE) != 0 {
+            "dry-run"
+        } else {
+            "inactive"
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,7 +388,6 @@ mod iokit {
         static mach_task_self_: MachPort;
     }
 
-    /// Persistent IOKit UserClient session (keeps client-owned BOs alive until dropped).
     pub struct GpuSession {
         conn: IoConnect,
     }
@@ -475,6 +557,26 @@ mod iokit {
             Ok(stats)
         }
 
+        pub fn get_ring_stats(&self) -> Result<AMDGpuRingStatsOut, KernReturn> {
+            let mut stats = AMDGpuRingStatsOut::default();
+            let mut out_size = std::mem::size_of::<AMDGpuRingStatsOut>();
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    self.conn,
+                    KSELECTOR_GET_RING_STATS,
+                    std::ptr::null(),
+                    0,
+                    (&mut stats as *mut AMDGpuRingStatsOut).cast(),
+                    &mut out_size,
+                )
+            };
+            if kr != 0 { return Err(kr); }
+            if out_size != std::mem::size_of::<AMDGpuRingStatsOut>() {
+                return Err(-536_870_206);
+            }
+            Ok(stats)
+        }
+
         pub fn alloc_bo(&self, size_bytes: u64, domain: u32, flags: u32) -> Result<AMDGpuAllocBoOut, KernReturn> {
             let input = AMDGpuAllocBoIn { size_bytes, domain, flags };
             let mut out = AMDGpuAllocBoOut::default();
@@ -535,6 +637,71 @@ mod iokit {
                 size: size as usize,
             })
         }
+
+        pub fn submit_cs(
+            &self,
+            ring_id: u32,
+            ib_bo_handle: u32,
+            ib_byte_offset: u32,
+            ib_dword_count: u32,
+            flags: u32,
+        ) -> Result<AMDGpuSubmitCsOut, KernReturn> {
+            let input = AMDGpuSubmitCsIn {
+                ring_id,
+                ib_bo_handle,
+                ib_byte_offset,
+                ib_dword_count,
+                flags,
+                reserved: 0,
+            };
+            let mut out = AMDGpuSubmitCsOut::default();
+            let mut out_size = std::mem::size_of::<AMDGpuSubmitCsOut>();
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    self.conn,
+                    KSELECTOR_SUBMIT_CS,
+                    (&input as *const AMDGpuSubmitCsIn).cast(),
+                    std::mem::size_of::<AMDGpuSubmitCsIn>(),
+                    (&mut out as *mut AMDGpuSubmitCsOut).cast(),
+                    &mut out_size,
+                )
+            };
+            if kr != 0 { return Err(kr); }
+            if out_size != std::mem::size_of::<AMDGpuSubmitCsOut>() {
+                return Err(-536_870_206);
+            }
+            Ok(out)
+        }
+
+        pub fn wait_fence(
+            &self,
+            ring_id: u32,
+            fence_seq: u64,
+            timeout_ms: u32,
+        ) -> Result<AMDGpuWaitFenceOut, KernReturn> {
+            let input = AMDGpuWaitFenceIn {
+                fence_seq,
+                ring_id,
+                timeout_ms,
+            };
+            let mut out = AMDGpuWaitFenceOut::default();
+            let mut out_size = std::mem::size_of::<AMDGpuWaitFenceOut>();
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    self.conn,
+                    KSELECTOR_WAIT_FENCE,
+                    (&input as *const AMDGpuWaitFenceIn).cast(),
+                    std::mem::size_of::<AMDGpuWaitFenceIn>(),
+                    (&mut out as *mut AMDGpuWaitFenceOut).cast(),
+                    &mut out_size,
+                )
+            };
+            if kr != 0 { return Err(kr); }
+            if out_size != std::mem::size_of::<AMDGpuWaitFenceOut>() {
+                return Err(-536_870_206);
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -565,6 +732,13 @@ pub fn query_fw_status() -> Result<AMDGpuFwStatusOut, i32> {
 pub fn query_mem_stats() -> Result<AMDGpuMemStatsOut, i32> {
     #[cfg(target_os = "macos")]
     { GpuSession::open()?.get_mem_stats() }
+    #[cfg(not(target_os = "macos"))]
+    { Err(-1) }
+}
+
+pub fn query_ring_stats() -> Result<AMDGpuRingStatsOut, i32> {
+    #[cfg(target_os = "macos")]
+    { GpuSession::open()?.get_ring_stats() }
     #[cfg(not(target_os = "macos"))]
     { Err(-1) }
 }
@@ -644,5 +818,42 @@ mod tests {
         assert_eq!(offset_of!(AMDGpuMemStatsOut, gart_table_phys_addr), 56);
         assert_eq!(offset_of!(AMDGpuMemStatsOut, gart_pte_count), 64);
         assert_eq!(offset_of!(AMDGpuMemStatsOut, active_gart_ptes), 68);
+    }
+
+    #[test]
+    fn pm4_ring_and_fence_structs_match_cpp_abi() {
+        assert_eq!(size_of::<AMDGpuSubmitCsIn>(), 24);
+        assert_eq!(align_of::<AMDGpuSubmitCsIn>(), 4);
+        assert_eq!(offset_of!(AMDGpuSubmitCsIn, ib_bo_handle), 4);
+        assert_eq!(offset_of!(AMDGpuSubmitCsIn, ib_byte_offset), 8);
+        assert_eq!(offset_of!(AMDGpuSubmitCsIn, ib_dword_count), 12);
+        assert_eq!(offset_of!(AMDGpuSubmitCsIn, flags), 16);
+
+        assert_eq!(size_of::<AMDGpuSubmitCsOut>(), 32);
+        assert_eq!(align_of::<AMDGpuSubmitCsOut>(), 8);
+        assert_eq!(offset_of!(AMDGpuSubmitCsOut, ring_wptr_before), 8);
+        assert_eq!(offset_of!(AMDGpuSubmitCsOut, ring_wptr_after), 16);
+        assert_eq!(offset_of!(AMDGpuSubmitCsOut, dwords_emitted), 24);
+        assert_eq!(offset_of!(AMDGpuSubmitCsOut, submit_flags), 28);
+
+        assert_eq!(size_of::<AMDGpuWaitFenceIn>(), 16);
+        assert_eq!(align_of::<AMDGpuWaitFenceIn>(), 8);
+        assert_eq!(offset_of!(AMDGpuWaitFenceIn, ring_id), 8);
+        assert_eq!(offset_of!(AMDGpuWaitFenceIn, timeout_ms), 12);
+
+        assert_eq!(size_of::<AMDGpuWaitFenceOut>(), 24);
+        assert_eq!(align_of::<AMDGpuWaitFenceOut>(), 8);
+        assert_eq!(offset_of!(AMDGpuWaitFenceOut, signaled), 8);
+        assert_eq!(offset_of!(AMDGpuWaitFenceOut, elapsed_us), 12);
+        assert_eq!(offset_of!(AMDGpuWaitFenceOut, status_flags), 16);
+
+        assert_eq!(size_of::<AMDGpuRingStatsOut>(), 80);
+        assert_eq!(align_of::<AMDGpuRingStatsOut>(), 8);
+        assert_eq!(offset_of!(AMDGpuRingStatsOut, doorbell_dword_offset), 12);
+        assert_eq!(offset_of!(AMDGpuRingStatsOut, ring_gpu_addr), 16);
+        assert_eq!(offset_of!(AMDGpuRingStatsOut, wb_gpu_addr), 32);
+        assert_eq!(offset_of!(AMDGpuRingStatsOut, wptr_dwords), 48);
+        assert_eq!(offset_of!(AMDGpuRingStatsOut, last_submitted_fence), 64);
+        assert_eq!(offset_of!(AMDGpuRingStatsOut, last_completed_fence), 72);
     }
 }

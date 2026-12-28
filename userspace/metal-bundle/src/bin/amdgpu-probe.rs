@@ -3,13 +3,15 @@
 
 use amdmacgpu_metal_bridge::{
     hw_id_name, query_fw_status, query_gpu_info, query_ip_blocks, query_mem_stats,
-    AMDGpuFwStatusOut, AMDGpuInfoOut, AMDGpuIpBlockOut, AMDGpuIpDiscoverySummary,
-    AMDGpuMemStatsOut, IP_DISCOVERY_SIGNATURE,
+    query_ring_stats, AMDGpuFwStatusOut, AMDGpuInfoOut, AMDGpuIpBlockOut,
+    AMDGpuIpDiscoverySummary, AMDGpuMemStatsOut, AMDGpuRingStatsOut, IP_DISCOVERY_SIGNATURE,
+    PM4_NOP_PACKET,
 };
 #[cfg(target_os = "macos")]
 use amdmacgpu_metal_bridge::{
     GpuSession, BO_DOMAIN_GART, BO_DOMAIN_VRAM, BO_FLAG_CPU_ACCESS, BO_FLAG_MAPPABLE,
-    BO_FLAG_ZERO_INIT,
+    BO_FLAG_ZERO_INIT, CS_FLAG_USE_RELEASE_MEM, CS_OUT_FLAG_DOORBELL_RUNG,
+    CS_OUT_FLAG_DRY_RUN_COMPLETED, CS_OUT_FLAG_USED_RELEASE_MEM, RING_ID_GFX0,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -27,6 +29,8 @@ struct ProbeSnapshot {
     fw_status: Option<AMDGpuFwStatusOut>,
     #[serde(default)]
     mem_stats: Option<AMDGpuMemStatsOut>,
+    #[serde(default)]
+    ring_stats: Option<AMDGpuRingStatsOut>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +113,7 @@ struct CliArgs {
     gpu_index: Option<usize>,
     as_json: bool,
     bo_test: bool,
+    cs_test: bool,
     show_help: bool,
 }
 
@@ -119,6 +124,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
         gpu_index: None,
         as_json: false,
         bo_test: false,
+        cs_test: false,
         show_help: false,
     };
 
@@ -128,6 +134,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "-h" | "--help" => args.show_help = true,
             "--json" => args.as_json = true,
             "--bo-test" => args.bo_test = true,
+            "--cs-test" => args.cs_test = true,
             "--diff" => {
                 let path = it.next().ok_or("--diff requires a path to amdgpu_linux_capture.json")?;
                 args.diff_path = Some(PathBuf::from(path));
@@ -150,7 +157,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
 fn print_usage() {
     println!(
         "\
-amdgpu-probe - Query AMDGPUBringupUserClient, diff vs Linux capture, and smoke-test M2 BO allocator
+amdgpu-probe - Query AMDGPUBringupUserClient, diff vs Linux capture, and smoke-test M2/M3
 
 USAGE:
     amdgpu-probe [OPTIONS]
@@ -159,10 +166,19 @@ OPTIONS:
     --diff <FILE>       Diff live telemetry & IP blocks against amdgpu_linux_capture.json
     --gpu-index <N>     Select GPU index in Linux capture (default: auto-match PCI ID)
     --bo-test           Run live Stage 4 GART/VRAM BO alloc, map, read/write, and free smoke test
+    --cs-test           Run live Stage 5 PM4 ring IB submission & fence wait smoke test
     --json              Output live macOS snapshot as JSON
     --from-json <FILE>  Load macOS telemetry from a saved JSON snapshot (offline diffing)
     -h, --help          Show this help message"
     );
+}
+
+fn encode_nop_ib_bytes(dword_count: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dword_count * 4);
+    for _ in 0..dword_count {
+        out.extend_from_slice(&PM4_NOP_PACKET.to_le_bytes());
+    }
+    out
 }
 
 fn parse_hex_u64(raw: &str) -> Option<u64> {
@@ -382,6 +398,37 @@ fn print_mem_stats(stats: Option<&AMDGpuMemStatsOut>, active_stage: u16) {
     );
 }
 
+fn print_ring_stats(stats: Option<&AMDGpuRingStatsOut>, active_stage: u16) {
+    println!("\n=== Milestone 3 PM4 Command Ring & Fence Engine ===");
+    let Some(r) = stats.filter(|s| s.ring_ready != 0) else {
+        if active_stage < 5 {
+            println!("Not initialized (boot with amdgpu_stage=5 to enable GFX0 PM4 ring & fence tracker)");
+        } else {
+            println!("Unavailable (check Stage5Error in ioreg)");
+        }
+        return;
+    };
+
+    println!(
+        "GFX0 Ring Mode   : {} (size={} dwords, doorbell_dw_off=0x{:04x})",
+        r.mode_name(),
+        r.ring_size_dwords,
+        r.doorbell_dword_offset
+    );
+    println!(
+        "Ring Buffer      : gpu=0x{:016x}  phys=0x{:016x}",
+        r.ring_gpu_addr, r.ring_phys_addr
+    );
+    println!(
+        "WB / Fence Page  : gpu=0x{:016x}  phys=0x{:016x}",
+        r.wb_gpu_addr, r.wb_phys_addr
+    );
+    println!(
+        "Pointers & Fence : wptr={}  rptr={}  submitted={}  completed={}",
+        r.wptr_dwords, r.rptr_dwords, r.last_submitted_fence, r.last_completed_fence
+    );
+}
+
 #[cfg(target_os = "macos")]
 fn run_bo_smoke_test() -> Result<(), String> {
     println!("\n=== Running Milestone 2 BO Allocator Smoke Test ===");
@@ -395,7 +442,6 @@ fn run_bo_smoke_test() -> Result<(), String> {
         return Err("allocator not ready (boot with amdgpu_stage=4)".to_string());
     }
 
-    // 1. GART BO: alloc 64 KiB, map via IOConnectMapMemory64, write/verify pattern, unmap & free
     const TEST_SIZE: u64 = 64 * 1024;
     let gart_bo = session
         .alloc_bo(TEST_SIZE, BO_DOMAIN_GART, BO_FLAG_CPU_ACCESS | BO_FLAG_ZERO_INIT)
@@ -421,11 +467,9 @@ fn run_bo_smoke_test() -> Result<(), String> {
         if mapped.len() < TEST_SIZE as usize {
             return Err(format!("mapped GART BO size {} < {}", mapped.len(), TEST_SIZE));
         }
-        // Verify zero-init
         if mapped.as_slice().iter().any(|&b| b != 0) {
             return Err("GART BO zero-init verification failed".to_string());
         }
-        // Write deterministic pattern across all 16 pages and read back
         let buf = mapped.as_mut_slice();
         for (idx, chunk) in buf.chunks_exact_mut(4).enumerate() {
             let val = 0xA55A_0000u32 ^ (idx as u32);
@@ -456,7 +500,6 @@ fn run_bo_smoke_test() -> Result<(), String> {
         .free_bo(gart_bo.handle)
         .map_err(|kr| format!("GART free_bo failed (0x{:08x})", kr as u32))?;
 
-    // 2. VRAM BO: allocate inside safe middle arena and free cleanly
     if before.vram_arena_size >= TEST_SIZE {
         let vram_bo = session
             .alloc_bo(TEST_SIZE, BO_DOMAIN_VRAM, BO_FLAG_CPU_ACCESS)
@@ -502,6 +545,125 @@ fn run_bo_smoke_test() -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 fn run_bo_smoke_test() -> Result<(), String> {
     Err("--bo-test is only supported on macOS with AMDGPUBringup.kext loaded".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn run_cs_smoke_test() -> Result<(), String> {
+    println!("\n=== Running Milestone 3 PM4 Ring & Fence Smoke Test ===");
+    let session = GpuSession::open()
+        .map_err(|kr| format!("failed to open AMDGPUBringupUserClient (0x{:08x})", kr as u32))?;
+
+    let before_ring = session
+        .get_ring_stats()
+        .map_err(|kr| format!("kSelectorGetRingStats failed (0x{:08x})", kr as u32))?;
+    if before_ring.ring_ready == 0 {
+        return Err("PM4 ring not ready (boot with amdgpu_stage=5)".to_string());
+    }
+    let before_mem = session
+        .get_mem_stats()
+        .map_err(|kr| format!("kSelectorGetMemStats failed (0x{:08x})", kr as u32))?;
+
+    println!(
+        "[RING] Ready in {} mode (ring_gpu=0x{:016x}, wb_gpu=0x{:016x}, wptr={})",
+        before_ring.mode_name(),
+        before_ring.ring_gpu_addr,
+        before_ring.wb_gpu_addr,
+        before_ring.wptr_dwords
+    );
+
+    // 1. Submit NOP-only fence packet (PACKET3_WRITE_DATA)
+    let nop_sub = session
+        .submit_cs(RING_ID_GFX0, 0, 0, 0, 0)
+        .map_err(|kr| format!("NOP submit_cs failed (0x{:08x})", kr as u32))?;
+    let nop_wait = session
+        .wait_fence(RING_ID_GFX0, nop_sub.fence_seq, 500)
+        .map_err(|kr| format!("NOP wait_fence failed (0x{:08x})", kr as u32))?;
+
+    println!(
+        "[CS-1] NOP + WRITE_DATA fence={} wptr={}->{} (+{} dw) signaled={} dry_run={} doorbell={}",
+        nop_sub.fence_seq,
+        nop_sub.ring_wptr_before,
+        nop_sub.ring_wptr_after,
+        nop_sub.dwords_emitted,
+        nop_wait.signaled,
+        (nop_sub.submit_flags & CS_OUT_FLAG_DRY_RUN_COMPLETED) != 0,
+        (nop_sub.submit_flags & CS_OUT_FLAG_DOORBELL_RUNG) != 0
+    );
+    if nop_wait.signaled == 0 || nop_wait.completed_seq < nop_sub.fence_seq {
+        return Err(format!(
+            "NOP fence {} did not signal (completed={})",
+            nop_sub.fence_seq, nop_wait.completed_seq
+        ));
+    }
+
+    // 2. Allocate 4 KiB GART IB BO, write 4 PM4 NOP dwords, submit via PACKET3_INDIRECT_BUFFER + RELEASE_MEM
+    let ib_bo = session
+        .alloc_bo(4096, BO_DOMAIN_GART, BO_FLAG_CPU_ACCESS | BO_FLAG_ZERO_INIT)
+        .map_err(|kr| format!("IB BO alloc_bo failed (0x{:08x})", kr as u32))?;
+
+    {
+        let mut mapped = session
+            .map_bo(ib_bo.handle)
+            .map_err(|kr| format!("IB BO map_bo failed (0x{:08x})", kr as u32))?;
+        let ib_bytes = encode_nop_ib_bytes(4);
+        mapped.as_mut_slice()[..ib_bytes.len()].copy_from_slice(&ib_bytes);
+    }
+
+    let ib_sub = session
+        .submit_cs(RING_ID_GFX0, ib_bo.handle, 0, 4, CS_FLAG_USE_RELEASE_MEM)
+        .map_err(|kr| {
+            let _ = session.free_bo(ib_bo.handle);
+            format!("IB submit_cs failed (0x{:08x})", kr as u32)
+        })?;
+    let ib_wait = session
+        .wait_fence(RING_ID_GFX0, ib_sub.fence_seq, 500)
+        .map_err(|kr| {
+            let _ = session.free_bo(ib_bo.handle);
+            format!("IB wait_fence failed (0x{:08x})", kr as u32)
+        })?;
+
+    session
+        .free_bo(ib_bo.handle)
+        .map_err(|kr| format!("IB free_bo failed (0x{:08x})", kr as u32))?;
+
+    println!(
+        "[CS-2] IB(handle={}, 4 dw) + RELEASE_MEM fence={} wptr={}->{} (+{} dw) signaled={} release_mem={}",
+        ib_bo.handle,
+        ib_sub.fence_seq,
+        ib_sub.ring_wptr_before,
+        ib_sub.ring_wptr_after,
+        ib_sub.dwords_emitted,
+        ib_wait.signaled,
+        (ib_sub.submit_flags & CS_OUT_FLAG_USED_RELEASE_MEM) != 0
+    );
+
+    if ib_wait.signaled == 0 || ib_wait.completed_seq < ib_sub.fence_seq {
+        return Err(format!(
+            "IB fence {} did not signal (completed={})",
+            ib_sub.fence_seq, ib_wait.completed_seq
+        ));
+    }
+    if (ib_sub.ring_wptr_after % 8) != 0 {
+        return Err(format!(
+            "ring wptr {} is not 8-dword aligned",
+            ib_sub.ring_wptr_after
+        ));
+    }
+
+    let after_mem = session
+        .get_mem_stats()
+        .map_err(|kr| format!("after get_mem_stats failed (0x{:08x})", kr as u32))?;
+    if after_mem.active_bo_count != before_mem.active_bo_count {
+        return Err("IB BO leaked after --cs-test".to_string());
+    }
+
+    println!("[PASS] Milestone 3 PM4 ring & fence smoke test completed cleanly.");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_cs_smoke_test() -> Result<(), String> {
+    Err("--cs-test is only supported on macOS with AMDGPUBringup.kext loaded".to_string())
 }
 
 fn print_linux_dmesg_fw_reference(lines: &[String]) {
@@ -777,6 +939,7 @@ fn load_snapshot(path: &PathBuf) -> Result<ProbeSnapshot, String> {
         ip_discovery: None,
         fw_status: None,
         mem_stats: None,
+        ring_stats: None,
     })
 }
 
@@ -813,7 +976,14 @@ fn main() -> ExitCode {
         let ip_discovery = query_ip_blocks().ok();
         let fw_status = query_fw_status().ok();
         let mem_stats = query_mem_stats().ok();
-        ProbeSnapshot { gpu_info, ip_discovery, fw_status, mem_stats }
+        let ring_stats = query_ring_stats().ok();
+        ProbeSnapshot {
+            gpu_info,
+            ip_discovery,
+            fw_status,
+            mem_stats,
+            ring_stats,
+        }
     };
 
     if args.as_json {
@@ -828,11 +998,19 @@ fn main() -> ExitCode {
         print_telemetry(&snapshot.gpu_info, snapshot.ip_discovery.as_ref());
         print_fw_status(snapshot.fw_status.as_ref(), snapshot.gpu_info.active_stage);
         print_mem_stats(snapshot.mem_stats.as_ref(), snapshot.gpu_info.active_stage);
+        print_ring_stats(snapshot.ring_stats.as_ref(), snapshot.gpu_info.active_stage);
     }
 
     if args.bo_test {
         if let Err(e) = run_bo_smoke_test() {
             eprintln!("error: BO smoke test failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if args.cs_test {
+        if let Err(e) = run_cs_smoke_test() {
+            eprintln!("error: CS smoke test failed: {e}");
             return ExitCode::FAILURE;
         }
     }
@@ -901,5 +1079,14 @@ mod tests {
         diff_ip_blocks(&mac_blocks, &lin_raw, &mut rows);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, DiffStatus::Pass);
+    }
+
+    #[test]
+    fn encodes_pm4_nop_ib_words() {
+        let bytes = encode_nop_ib_bytes(4);
+        assert_eq!(bytes.len(), 16);
+        for chunk in bytes.chunks_exact(4) {
+            assert_eq!(u32::from_le_bytes(chunk.try_into().unwrap()), PM4_NOP_PACKET);
+        }
     }
 }

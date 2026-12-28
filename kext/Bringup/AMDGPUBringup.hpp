@@ -12,6 +12,7 @@
 #include "AMDGPUAllocator.hpp"
 #include "AMDGPUDeviceTable.hpp"
 #include "AMDGPUIPDiscovery.hpp"
+#include "AMDGPUPm4Ring.hpp"
 #include "AMDGPUSmnStatus.hpp"
 
 struct AMDGpuBoSlot {
@@ -28,6 +29,16 @@ struct AMDGpuBoSlot {
     void                     *ownerClient;
 };
 
+struct AMDGpuKernelGartBuf {
+    IOBufferMemoryDescriptor *desc;
+    void                     *cpuPtr;
+    uint64_t                  gpuAddr;
+    uint64_t                  physAddr;
+    uint64_t                  alignedSize;
+    uint32_t                  gartFirstPage;
+    uint32_t                  pageCount;
+};
+
 class AMDGPUBringup : public IOService {
     OSDeclareDefaultStructors(AMDGPUBringup)
 
@@ -42,6 +53,7 @@ public:
     void       fillIpBlocks(uint32_t startIndex, AMDGpuIpBlocksOut *out) const;
     void       fillFwStatus(AMDGpuFwStatusOut *out) const;
     void       fillMemStats(AMDGpuMemStatsOut *out) const;
+    void       fillRingStats(AMDGpuRingStatsOut *out) const;
 
     IOReturn   allocBoForClient(void *ownerClient, const AMDGpuAllocBoIn *in, AMDGpuAllocBoOut *out);
     IOReturn   freeBoForClient(void *ownerClient, uint32_t handle);
@@ -51,12 +63,18 @@ public:
                                        IOOptionBits *options,
                                        IOMemoryDescriptor **memoryOut);
 
+    IOReturn   submitCsForClient(void *ownerClient, const AMDGpuSubmitCsIn *in, AMDGpuSubmitCsOut *out);
+    IOReturn   waitFenceForClient(const AMDGpuWaitFenceIn *in, AMDGpuWaitFenceOut *out);
+
 private:
     IOPCIDevice *fPciDev          = nullptr;
     IOMemoryMap *fMmioMap         = nullptr;
     volatile uint32_t *fMmioBase  = nullptr;
+    IOMemoryMap *fDoorbellMap     = nullptr;
+    volatile uint32_t *fDoorbellBase = nullptr;
     IOLock      *fSmnLock         = nullptr;
     IOLock      *fBoLock          = nullptr;
+    IOLock      *fRingLock        = nullptr;
 
     uint32_t fStage               = 0;
     AMDGpuInfoOut fInfo {};
@@ -76,18 +94,30 @@ private:
     AMDGpuRangeAllocator      fGartAlloc;
     AMDGpuBoSlot              fBoSlots[kMaxActiveBos] {};
 
+    // Milestone 3: PM4 command ring & doorbell state
+    uint32_t                  fRingFlags         = 0u;
+    AMDGpuKernelGartBuf       fGfxRingBuf {};
+    AMDGpuKernelGartBuf       fGfxWbBuf {};
+    AMDGpuPm4Ring             fGfxRing;
+
     const AMDGpuDeviceEntry *lookupDevice(uint16_t devId) const;
     uint32_t readMmio32(uint32_t dwordReg) const;
     void     writeMmio32(uint32_t dwordReg, uint32_t value) const;
     uint32_t readSmn32(uint32_t smnByteAddr) const;
+    bool     ringDoorbell64(uint32_t doorbellDwordOffset, uint64_t value) const;
     bool     readVramIndirect(uint64_t vramByteOffset, uint8_t *dst, size_t byteLen) const;
     bool     readIpDiscoveryBlob(uint64_t vramRelOffset, uint8_t *dst, size_t byteLen, uint8_t *methodOut);
+
+    bool     allocKernelGartBuf(uint64_t sizeBytes, AMDGpuKernelGartBuf *out);
+    void     freeKernelGartBuf(AMDGpuKernelGartBuf *buf);
 
     void     recordBarGeometry();
     void     probeStage1Mmio();
     void     probeStage2IpDiscovery();
     void     probeStage3FwStatus();
     void     initStage4Allocator();
+    void     initStage5Ring();
+    void     teardownRing();
     void     teardownAllocator();
     void     releaseSlotLocked(AMDGpuBoSlot &slot);
     void     publishTelemetry();
@@ -114,11 +144,13 @@ private:
 
     static IOReturn sGetGpuInfo(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sAllocBo(OSObject *target, void *ref, IOExternalMethodArguments *args);
-    static IOReturn sSubmitCsStub(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sSubmitCs(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sGetIpBlocks(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sGetFwStatus(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sFreeBo(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sGetMemStats(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sWaitFence(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sGetRingStats(OSObject *target, void *ref, IOExternalMethodArguments *args);
 };
 
 #endif // AMDGPU_BRINGUP_HPP

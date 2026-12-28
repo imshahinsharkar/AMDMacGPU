@@ -16,14 +16,19 @@ bool AMDGPUBringup::init(OSDictionary *dict) {
     bzero(&fIpDiscovery, sizeof(fIpDiscovery));
     bzero(&fFwStatus, sizeof(fFwStatus));
     bzero(fBoSlots, sizeof(fBoSlots));
+    bzero(&fGfxRingBuf, sizeof(fGfxRingBuf));
+    bzero(&fGfxWbBuf, sizeof(fGfxWbBuf));
     fVramAlloc.reset();
     fGartAlloc.reset();
+    fGfxRing.reset();
 
-    fSmnLock = IOLockAlloc();
-    fBoLock  = IOLockAlloc();
-    if (!fSmnLock || !fBoLock) {
-        if (fSmnLock) { IOLockFree(fSmnLock); fSmnLock = nullptr; }
-        if (fBoLock)  { IOLockFree(fBoLock);  fBoLock  = nullptr; }
+    fSmnLock  = IOLockAlloc();
+    fBoLock   = IOLockAlloc();
+    fRingLock = IOLockAlloc();
+    if (!fSmnLock || !fBoLock || !fRingLock) {
+        if (fRingLock) { IOLockFree(fRingLock); fRingLock = nullptr; }
+        if (fBoLock)   { IOLockFree(fBoLock);   fBoLock   = nullptr; }
+        if (fSmnLock)  { IOLockFree(fSmnLock);  fSmnLock  = nullptr; }
         return false;
     }
     return true;
@@ -92,12 +97,17 @@ bool AMDGPUBringup::start(IOService *provider) {
         initStage4Allocator();
     }
 
+    // Stage 5 (opt-in): initialize GART-backed PM4 command ring & fence tracker (dry-run by default)
+    if (fStage >= 5) {
+        initStage5Ring();
+    }
+
     publishTelemetry();
     registerService();
 
-    IOLog("AMDGPUBringup: dev=0x%04x rev=0x%02x stage=%u vram=%uMB ipBlocks=%u fwFlags=0x%08x allocReady=%u\n",
+    IOLog("AMDGPUBringup: dev=0x%04x rev=0x%02x stage=%u vram=%uMB ipBlocks=%u alloc=%u ringFlags=0x%x\n",
           fInfo.deviceId, fInfo.revisionId, fStage, fInfo.vramSizeMB,
-          fIpDiscovery.totalBlocks, fFwStatus.probeFlags, fAllocatorReady ? 1u : 0u);
+          fIpDiscovery.totalBlocks, fAllocatorReady ? 1u : 0u, fRingFlags);
     return true;
 }
 
@@ -145,6 +155,21 @@ uint32_t AMDGPUBringup::readSmn32(uint32_t smnByteAddr) const {
     const uint32_t val = readMmio32(fFwStatus.pcieData2Reg);
     IOLockUnlock(fSmnLock);
     return val;
+}
+
+bool AMDGPUBringup::ringDoorbell64(uint32_t doorbellDwordOffset, uint64_t value) const {
+    if (!fDoorbellBase || !fDoorbellMap) return false;
+    const uint64_t byteOffset = static_cast<uint64_t>(doorbellDwordOffset) * 4ULL;
+    if ((byteOffset & 7ULL) != 0ULL || byteOffset + 8ULL > fDoorbellMap->getLength()) {
+        return false;
+    }
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    auto *db64 = reinterpret_cast<volatile uint64_t *>(
+        reinterpret_cast<uintptr_t>(fDoorbellBase) + static_cast<uintptr_t>(byteOffset));
+    *db64 = value;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return true;
 }
 
 bool AMDGPUBringup::readVramIndirect(uint64_t vramByteOffset, uint8_t *dst, size_t byteLen) const {
@@ -205,7 +230,6 @@ bool AMDGPUBringup::readIpDiscoveryBlob(uint64_t vramRelOffset,
         }
     }
 
-    // Fallback for small-BAR / non-ReBAR systems (or forced via boot-arg)
     if (readVramIndirect(vramRelOffset, dst, byteLen)) {
         *methodOut = kIpReadMmIndexIndirect;
         return true;
@@ -280,21 +304,17 @@ void AMDGPUBringup::probeStage3FwStatus() {
     }
     fFwStatus.probeFlags |= kFwFlagMmioAvailable;
 
-    // 1. Read-only MP0 (PSP) MMIO status registers if IP Discovery supplied MP0 base
     if (fFwStatus.mp0Major != 0) {
         fFwStatus.mp0C2pMsg33 = readMmio32(fFwStatus.mp0BaseDword + kMp0C2pMsg33Offset);
         fFwStatus.mp0C2pMsg35 = readMmio32(fFwStatus.mp0BaseDword + kMp0C2pMsg35Offset);
         fFwStatus.mp0C2pMsg81 = readMmio32(fFwStatus.mp0BaseDword + kMp0C2pMsg81Offset);
     }
 
-    // 2. Read-only MP1 (SMU) MMIO response registers if IP Discovery supplied MP1 base
     if (fFwStatus.mp1Major != 0) {
         fFwStatus.mp1C2pMsg82 = readMmio32(fFwStatus.mp1BaseDword + kMp1C2pMsg82Offset);
         fFwStatus.mp1C2pMsg90 = readMmio32(fFwStatus.mp1BaseDword + kMp1C2pMsg90Offset);
     }
 
-    // 3. Read-only SMN probe via NBIF PCIE_INDEX2/PCIE_DATA2
-    //    Skipped by default on APUs unless amdgpu_allow_apu_smn=1 is set.
     uint32_t allowApuSmn = 0;
     PE_parse_boot_argn("amdgpu_allow_apu_smn", &allowApuSmn, sizeof(allowApuSmn));
 
@@ -312,14 +332,12 @@ void AMDGPUBringup::probeStage3FwStatus() {
 void AMDGPUBringup::initStage4Allocator() {
     IOLockLock(fBoLock);
 
-    // 1. Carve safe VRAM arena between UEFI GOP framebuffer (bottom) and IP Discovery/PSP (top)
     const uint64_t totalVramBytes = static_cast<uint64_t>(fInfo.vramSizeMB) * 1024ULL * 1024ULL;
     uint64_t vramStart = 0ULL;
     uint64_t vramSize  = 0ULL;
     amdgpuComputeSafeVramArena(totalVramBytes, &vramStart, &vramSize);
     fVramAlloc.init(vramStart, vramSize);
 
-    // 2. Place GART aperture safely above VRAM (at least 4 GiB)
     uint64_t gartBase = kGartDefaultApertureBase;
     if (totalVramBytes > gartBase) {
         gartBase = amdgpuAlignUp(totalVramBytes, 256ULL * 1024ULL * 1024ULL);
@@ -328,7 +346,6 @@ void AMDGPUBringup::initStage4Allocator() {
     const uint32_t pteCount = static_cast<uint32_t>(gartSize / kGpuPageSize);
     const size_t   pteBytes = static_cast<size_t>(pteCount) * sizeof(uint64_t); // 256 KiB
 
-    // Allocate physically contiguous shadow GART PTE table (staged for Milestone 3 VM_CONTEXT0)
     fGartTableDesc = IOBufferMemoryDescriptor::withOptions(
         kIODirectionInOut | kIOMemoryPhysicallyContiguous,
         static_cast<vm_size_t>(pteBytes),
@@ -370,6 +387,181 @@ void AMDGPUBringup::initStage4Allocator() {
     fAllocatorReady = true;
 
     IOLockUnlock(fBoLock);
+}
+
+bool AMDGPUBringup::allocKernelGartBuf(uint64_t sizeBytes, AMDGpuKernelGartBuf *out) {
+    if (!out || sizeBytes == 0ULL) return false;
+    bzero(out, sizeof(*out));
+
+    const uint64_t alignedSize = amdgpuAlignUp(sizeBytes, kGpuPageSize);
+    if (alignedSize == 0ULL) return false;
+    const uint32_t pageCount = static_cast<uint32_t>(alignedSize / kGpuPageSize);
+
+    IOLockLock(fBoLock);
+    if (!fAllocatorReady || !fGartTableCpu) {
+        IOLockUnlock(fBoLock);
+        return false;
+    }
+
+    uint64_t gpuAddr = 0ULL;
+    if (!fGartAlloc.alloc(alignedSize, kGpuPageSize, &gpuAddr)) {
+        IOLockUnlock(fBoLock);
+        return false;
+    }
+
+    const uint32_t firstPage = static_cast<uint32_t>((gpuAddr - fGartAlloc.base()) / kGpuPageSize);
+    if (firstPage + pageCount > fGartPteCount) {
+        fGartAlloc.freeRange(gpuAddr, alignedSize);
+        IOLockUnlock(fBoLock);
+        return false;
+    }
+
+    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::withOptions(
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+        static_cast<vm_size_t>(alignedSize),
+        static_cast<vm_offset_t>(kGpuPageSize));
+    if (!desc) {
+        fGartAlloc.freeRange(gpuAddr, alignedSize);
+        IOLockUnlock(fBoLock);
+        return false;
+    }
+
+    if (desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        desc->release();
+        fGartAlloc.freeRange(gpuAddr, alignedSize);
+        IOLockUnlock(fBoLock);
+        return false;
+    }
+
+    IOByteCount segLen = 0;
+    const addr64_t phys = desc->getPhysicalSegment(0, &segLen);
+    void *cpuPtr        = desc->getBytesNoCopy();
+    if (!cpuPtr || phys == 0ULL || segLen < alignedSize) {
+        desc->complete(kIODirectionInOut);
+        desc->release();
+        fGartAlloc.freeRange(gpuAddr, alignedSize);
+        IOLockUnlock(fBoLock);
+        return false;
+    }
+
+    bzero(cpuPtr, static_cast<size_t>(alignedSize));
+    const auto family = static_cast<AMDGpuFamily>(fInfo.family);
+    for (uint32_t p = 0; p < pageCount; ++p) {
+        fGartTableCpu[firstPage + p] =
+            amdgpuEncodeGartPte(phys + static_cast<uint64_t>(p) * kGpuPageSize, family);
+    }
+    fActiveGartPtes += pageCount;
+
+    out->desc          = desc;
+    out->cpuPtr        = cpuPtr;
+    out->gpuAddr       = gpuAddr;
+    out->physAddr      = phys;
+    out->alignedSize   = alignedSize;
+    out->gartFirstPage = firstPage;
+    out->pageCount     = pageCount;
+
+    IOLockUnlock(fBoLock);
+    return true;
+}
+
+void AMDGPUBringup::freeKernelGartBuf(AMDGpuKernelGartBuf *buf) {
+    if (!buf || !buf->desc || !fBoLock) return;
+
+    IOLockLock(fBoLock);
+    if (fGartTableCpu && buf->gartFirstPage + buf->pageCount <= fGartPteCount) {
+        for (uint32_t p = 0; p < buf->pageCount; ++p) {
+            if (fGartTableCpu[buf->gartFirstPage + p] != 0ULL) {
+                fGartTableCpu[buf->gartFirstPage + p] = 0ULL;
+                if (fActiveGartPtes > 0u) --fActiveGartPtes;
+            }
+        }
+    }
+    if (fAllocatorReady && buf->alignedSize > 0ULL) {
+        fGartAlloc.freeRange(buf->gpuAddr, buf->alignedSize);
+    }
+    buf->desc->complete(kIODirectionInOut);
+    buf->desc->release();
+    bzero(buf, sizeof(*buf));
+    IOLockUnlock(fBoLock);
+}
+
+void AMDGPUBringup::initStage5Ring() {
+    IOLockLock(fRingLock);
+
+    if (!fAllocatorReady) {
+        IOLockUnlock(fRingLock);
+        setProperty("Stage5Error", "Stage 4 allocator not ready; cannot create GART-backed PM4 ring");
+        return;
+    }
+
+    if (!allocKernelGartBuf(kGfxRingSizeBytes, &fGfxRingBuf)) {
+        IOLockUnlock(fRingLock);
+        setProperty("Stage5Error", "Failed to allocate 64 KiB GART-backed GFX0 PM4 ring buffer");
+        return;
+    }
+
+    if (!allocKernelGartBuf(kGpuPageSize, &fGfxWbBuf)) {
+        freeKernelGartBuf(&fGfxRingBuf);
+        IOLockUnlock(fRingLock);
+        setProperty("Stage5Error", "Failed to allocate 4 KiB GART-backed WB/fence page");
+        return;
+    }
+
+    const uint32_t dbDwordOff =
+        amdgpuDefaultGfxDoorbellDwordOffset(static_cast<AMDGpuFamily>(fInfo.family));
+
+    if (!fGfxRing.init(static_cast<uint32_t *>(fGfxRingBuf.cpuPtr),
+                       kGfxRingSizeDwords,
+                       fGfxRingBuf.gpuAddr,
+                       static_cast<volatile uint64_t *>(fGfxWbBuf.cpuPtr),
+                       fGfxWbBuf.gpuAddr,
+                       dbDwordOff)) {
+        freeKernelGartBuf(&fGfxWbBuf);
+        freeKernelGartBuf(&fGfxRingBuf);
+        IOLockUnlock(fRingLock);
+        setProperty("Stage5Error", "Failed to initialize AMDGpuPm4Ring state");
+        return;
+    }
+
+    fRingFlags = kRingFlagReady | kRingFlagDryRunMode;
+
+    // Hardware BAR2 doorbell is strictly opt-in until CP/GFX ring registers are live
+    uint32_t hwDoorbell = 0u;
+    PE_parse_boot_argn("amdgpu_ring_hw_doorbell", &hwDoorbell, sizeof(hwDoorbell));
+
+    if (hwDoorbell != 0u) {
+        fDoorbellMap = fPciDev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+        const uint64_t dbByteEnd = static_cast<uint64_t>(dbDwordOff) * 4ULL + 8ULL;
+        if (fDoorbellMap && fDoorbellMap->getLength() >= dbByteEnd) {
+            fDoorbellBase = reinterpret_cast<volatile uint32_t *>(fDoorbellMap->getVirtualAddress());
+            fRingFlags = kRingFlagReady | kRingFlagHwDoorbell;
+        } else {
+            if (fDoorbellMap) {
+                fDoorbellMap->release();
+                fDoorbellMap = nullptr;
+            }
+            setProperty("Stage5DoorbellNote", "BAR2 doorbell unavailable or too small; falling back to dry-run");
+        }
+    }
+
+    IOLockUnlock(fRingLock);
+}
+
+void AMDGPUBringup::teardownRing() {
+    if (!fRingLock) return;
+    IOLockLock(fRingLock);
+
+    if (fDoorbellMap) {
+        fDoorbellMap->release();
+        fDoorbellMap  = nullptr;
+        fDoorbellBase = nullptr;
+    }
+    fGfxRing.reset();
+    fRingFlags = 0u;
+    freeKernelGartBuf(&fGfxWbBuf);
+    freeKernelGartBuf(&fGfxRingBuf);
+
+    IOLockUnlock(fRingLock);
 }
 
 void AMDGPUBringup::releaseSlotLocked(AMDGpuBoSlot &slot) {
@@ -447,7 +639,6 @@ IOReturn AMDGPUBringup::allocBoForClient(void *ownerClient,
         return kIOReturnNotReady;
     }
 
-    // Find an empty BO table slot
     int32_t freeIdx = -1;
     for (uint32_t i = 0; i < kMaxActiveBos; ++i) {
         if (!fBoSlots[i].inUse) {
@@ -499,7 +690,6 @@ IOReturn AMDGPUBringup::allocBoForClient(void *ownerClient,
             if (cpuPtr) bzero(cpuPtr, static_cast<size_t>(alignedSize));
         }
 
-        // Populate AMD 64-bit shadow GART PTEs for every 4 KiB scatter-gather page
         uint32_t pageIdx = 0u;
         uint64_t firstPhys = 0ULL;
         IOByteCount offset = 0;
@@ -549,7 +739,6 @@ IOReturn AMDGPUBringup::allocBoForClient(void *ownerClient,
         slot.ownerClient   = ownerClient;
         ++fActiveBoCount;
     } else {
-        // VRAM domain BO (carved safely inside [vramArenaStart, vramArenaStart + vramArenaSize))
         if (fVramAlloc.totalSize() == 0ULL) {
             IOLockUnlock(fBoLock);
             return kIOReturnNoMemory;
@@ -652,7 +841,7 @@ IOReturn AMDGPUBringup::retainBoMemoryForClient(void *ownerClient,
             IOLockUnlock(fBoLock);
             if (!vramDesc) return kIOReturnNoMemory;
             if (options) *options |= kIOMapWriteCombineCache;
-            *memoryOut = vramDesc; // already retained (+1) for IOUserClient caller
+            *memoryOut = vramDesc;
             return kIOReturnSuccess;
         }
 
@@ -662,6 +851,178 @@ IOReturn AMDGPUBringup::retainBoMemoryForClient(void *ownerClient,
 
     IOLockUnlock(fBoLock);
     return kIOReturnNotFound;
+}
+
+IOReturn AMDGPUBringup::submitCsForClient(void *ownerClient,
+                                          const AMDGpuSubmitCsIn *in,
+                                          AMDGpuSubmitCsOut *out) {
+    if (!ownerClient || !in || !out) return kIOReturnBadArgument;
+    if (in->ringId != kRingIdGfx0) return kIOReturnUnsupported;
+    bzero(out, sizeof(*out));
+
+    // Lock ordering: fRingLock -> fBoLock (fBoLock never acquires fRingLock)
+    IOLockLock(fRingLock);
+    if (!fGfxRing.isReady() || (fRingFlags & kRingFlagReady) == 0u) {
+        IOLockUnlock(fRingLock);
+        return kIOReturnNotReady;
+    }
+
+    uint64_t ibGpuAddr = 0ULL;
+    const bool hasIb = (in->ibBoHandle != 0u);
+    if (hasIb) {
+        if (in->ibDwordCount == 0u ||
+            in->ibDwordCount > kPm4MaxIbDwords ||
+            (in->ibByteOffset & 3u) != 0u) {
+            IOLockUnlock(fRingLock);
+            return kIOReturnBadArgument;
+        }
+
+        const uint64_t ibByteLen = static_cast<uint64_t>(in->ibDwordCount) * 4ULL;
+        const uint64_t ibEnd     = static_cast<uint64_t>(in->ibByteOffset) + ibByteLen;
+
+        bool foundBo = false;
+        bool boundsOk = false;
+
+        IOLockLock(fBoLock);
+        for (uint32_t i = 0; i < kMaxActiveBos; ++i) {
+            const AMDGpuBoSlot &slot = fBoSlots[i];
+            if (slot.inUse && slot.handle == in->ibBoHandle && slot.ownerClient == ownerClient) {
+                foundBo = true;
+                if (ibEnd <= slot.alignedSize) {
+                    ibGpuAddr = slot.gpuAddr + static_cast<uint64_t>(in->ibByteOffset);
+                    boundsOk  = true;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(fBoLock);
+
+        if (!foundBo) {
+            IOLockUnlock(fRingLock);
+            return kIOReturnNotFound;
+        }
+        if (!boundsOk) {
+            IOLockUnlock(fRingLock);
+            return kIOReturnBadArgument;
+        }
+    } else if (in->ibDwordCount != 0u || in->ibByteOffset != 0u) {
+        IOLockUnlock(fRingLock);
+        return kIOReturnBadArgument;
+    }
+
+    const uint64_t wptrBefore = fGfxRing.wptr();
+    const uint64_t fenceSeq   = fGfxRing.allocateFenceSeq();
+
+    if (hasIb) {
+        if (!fGfxRing.emitIndirectBuffer(ibGpuAddr, in->ibDwordCount, 0u)) {
+            IOLockUnlock(fRingLock);
+            return kIOReturnInternalError;
+        }
+    } else {
+        fGfxRing.emitNop(1u);
+    }
+
+    uint32_t outFlags = 0u;
+    const bool useReleaseMem = (in->flags & kCsFlagUseReleaseMem) != 0u;
+    if (useReleaseMem) {
+        fGfxRing.emitFenceReleaseMem64(fenceSeq);
+        outFlags |= kCsOutFlagUsedReleaseMem;
+    } else {
+        fGfxRing.emitFenceWriteData64(fenceSeq);
+    }
+
+    // Pad submission to 8-dword (32-byte) GFX ring alignment
+    fGfxRing.padToAlign(kPm4RingAlignDwords);
+    fGfxRing.publishWptrPoll();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    const uint64_t wptrAfter = fGfxRing.wptr();
+    const bool hwMode =
+        ((fRingFlags & kRingFlagHwDoorbell) != 0u) &&
+        ((in->flags & kCsFlagDryRunOnly) == 0u);
+
+    if (hwMode) {
+        if (ringDoorbell64(fGfxRing.doorbellDwordOffset(), wptrAfter)) {
+            outFlags |= kCsOutFlagDoorbellRung;
+        } else {
+            fGfxRing.completeDryRun(fenceSeq);
+            outFlags |= kCsOutFlagDryRunCompleted;
+        }
+    } else {
+        fGfxRing.completeDryRun(fenceSeq);
+        outFlags |= kCsOutFlagDryRunCompleted;
+    }
+
+    out->fenceSeq       = fenceSeq;
+    out->ringWptrBefore = wptrBefore;
+    out->ringWptrAfter  = wptrAfter;
+    out->dwordsEmitted  = static_cast<uint32_t>(wptrAfter - wptrBefore);
+    out->submitFlags    = outFlags;
+
+    IOLockUnlock(fRingLock);
+    return kIOReturnSuccess;
+}
+
+IOReturn AMDGPUBringup::waitFenceForClient(const AMDGpuWaitFenceIn *in,
+                                           AMDGpuWaitFenceOut *out) {
+    if (!in || !out) return kIOReturnBadArgument;
+    if (in->ringId != kRingIdGfx0) return kIOReturnUnsupported;
+    bzero(out, sizeof(*out));
+
+    IOLockLock(fRingLock);
+    if (!fGfxRing.isReady() || (fRingFlags & kRingFlagReady) == 0u) {
+        IOLockUnlock(fRingLock);
+        return kIOReturnNotReady;
+    }
+
+    const uint32_t ringFlags    = fRingFlags;
+    const uint64_t maxSubmitted = fGfxRing.lastSubmittedFence();
+    uint64_t completed          = fGfxRing.readCompletedFence();
+    IOLockUnlock(fRingLock);
+
+    out->statusFlags = ringFlags;
+
+    if (in->fenceSeq == 0ULL || completed >= in->fenceSeq) {
+        out->completedSeq = completed;
+        out->signaled     = 1u;
+        out->elapsedUs    = 0u;
+        return kIOReturnSuccess;
+    }
+
+    // Do not sleep on a sequence number that was never submitted or in dry-run mode
+    if (in->fenceSeq > maxSubmitted || (ringFlags & kRingFlagHwDoorbell) == 0u) {
+        out->completedSeq = completed;
+        out->signaled     = 0u;
+        out->elapsedUs    = 0u;
+        return kIOReturnSuccess;
+    }
+
+    const uint32_t maxWaitMs =
+        (in->timeoutMs > kMaxFenceWaitTimeoutMs) ? kMaxFenceWaitTimeoutMs : in->timeoutMs;
+    uint32_t waitedMs = 0u;
+
+    while (waitedMs < maxWaitMs) {
+        IOSleep(1);
+        ++waitedMs;
+
+        IOLockLock(fRingLock);
+        const bool stillReady = fGfxRing.isReady();
+        completed = stillReady ? fGfxRing.readCompletedFence() : 0ULL;
+        IOLockUnlock(fRingLock);
+
+        if (!stillReady) return kIOReturnNotReady;
+        if (completed >= in->fenceSeq) {
+            out->completedSeq = completed;
+            out->signaled     = 1u;
+            out->elapsedUs    = waitedMs * 1000u;
+            return kIOReturnSuccess;
+        }
+    }
+
+    out->completedSeq = completed;
+    out->signaled     = (completed >= in->fenceSeq) ? 1u : 0u;
+    out->elapsedUs    = waitedMs * 1000u;
+    return kIOReturnSuccess;
 }
 
 void AMDGPUBringup::publishTelemetry() {
@@ -689,7 +1050,6 @@ void AMDGPUBringup::publishTelemetry() {
     setProperty("IPDiscoveryBlockCount", static_cast<uint64_t>(fIpDiscovery.totalBlocks), 32);
     setProperty("IPDiscoveryChecksumOK", fIpDiscovery.binaryChecksumOk != 0);
 
-    // Publish key bring-up IP blocks to IORegistry for quick SSH / ioreg triage
     for (uint32_t i = 0; i < fIpDiscovery.totalBlocks; ++i) {
         const AMDGpuIpBlockOut &b = fIpDiscovery.blocks[i];
         if (b.hwId != 11 && b.hwId != 12 && b.hwId != 42 && b.hwId != 1 && b.hwId != 255 && b.hwId != 271) {
@@ -703,7 +1063,6 @@ void AMDGPUBringup::publishTelemetry() {
         setProperty(keyBuf, valBuf);
     }
 
-    // Publish Stage 3 PSP/SMU firmware telemetry when probed
     if (fFwStatus.probeFlags & kFwFlagProbed) {
         setProperty("FwProbeFlags", static_cast<uint64_t>(fFwStatus.probeFlags), 32);
         setProperty("PSP_C2PMSG_33", static_cast<uint64_t>(fFwStatus.mp0C2pMsg33), 32);
@@ -717,7 +1076,6 @@ void AMDGPUBringup::publishTelemetry() {
         setProperty("SMU_ResponseReady", (fFwStatus.probeFlags & kFwFlagSmuResponseReady) != 0);
     }
 
-    // Publish Stage 4 allocator telemetry when initialized
     setProperty("AllocatorReady", fAllocatorReady);
     if (fAllocatorReady) {
         setProperty("VRAMArenaStart", fVramAlloc.base(), 64);
@@ -726,6 +1084,15 @@ void AMDGPUBringup::publishTelemetry() {
         setProperty("GARTApertureSize", fGartAlloc.totalSize(), 64);
         setProperty("GARTTablePhysAddr", fGartTablePhysAddr, 64);
         setProperty("GARTPteCount", static_cast<uint64_t>(fGartPteCount), 32);
+    }
+
+    setProperty("RingReady", (fRingFlags & kRingFlagReady) != 0u);
+    if (fRingFlags & kRingFlagReady) {
+        setProperty("RingMode", (fRingFlags & kRingFlagHwDoorbell) ? "hw-doorbell" : "dry-run");
+        setProperty("RingGpuAddr", fGfxRing.ringGpuAddr(), 64);
+        setProperty("RingPhysAddr", fGfxRingBuf.physAddr, 64);
+        setProperty("RingWbGpuAddr", fGfxRing.wbGpuAddr(), 64);
+        setProperty("RingDoorbellDwordOffset", static_cast<uint64_t>(fGfxRing.doorbellDwordOffset()), 32);
     }
 }
 
@@ -784,7 +1151,29 @@ void AMDGPUBringup::fillMemStats(AMDGpuMemStatsOut *out) const {
     IOLockUnlock(fBoLock);
 }
 
+void AMDGPUBringup::fillRingStats(AMDGpuRingStatsOut *out) const {
+    if (!out) return;
+    bzero(out, sizeof(*out));
+    if (!fRingLock) return;
+
+    IOLockLock(fRingLock);
+    out->ringReady           = (fRingFlags & kRingFlagReady) ? 1u : 0u;
+    out->ringFlags           = fRingFlags;
+    out->ringSizeDwords      = fGfxRing.sizeDwords();
+    out->doorbellDwordOffset = fGfxRing.doorbellDwordOffset();
+    out->ringGpuAddr         = fGfxRing.ringGpuAddr();
+    out->ringPhysAddr        = fGfxRingBuf.physAddr;
+    out->wbGpuAddr           = fGfxRing.wbGpuAddr();
+    out->wbPhysAddr          = fGfxWbBuf.physAddr;
+    out->wptrDwords          = fGfxRing.wptr();
+    out->rptrDwords          = fGfxRing.readRptr();
+    out->lastSubmittedFence  = fGfxRing.lastSubmittedFence();
+    out->lastCompletedFence  = fGfxRing.readCompletedFence();
+    IOLockUnlock(fRingLock);
+}
+
 void AMDGPUBringup::stop(IOService *provider) {
+    teardownRing();
     teardownAllocator();
     if (fMmioMap) {
         fMmioMap->release();
@@ -795,6 +1184,10 @@ void AMDGPUBringup::stop(IOService *provider) {
 }
 
 void AMDGPUBringup::free() {
+    if (fRingLock) {
+        IOLockFree(fRingLock);
+        fRingLock = nullptr;
+    }
     if (fBoLock) {
         IOLockFree(fBoLock);
         fBoLock = nullptr;
@@ -868,8 +1261,21 @@ IOReturn AMDGPUBringupUserClient::sAllocBo(OSObject *target, void *, IOExternalM
     return kr;
 }
 
-IOReturn AMDGPUBringupUserClient::sSubmitCsStub(OSObject *, void *, IOExternalMethodArguments *) {
-    return kIOReturnUnsupported; // Milestone 3: GFX/SDMA PM4 ring submission
+IOReturn AMDGPUBringupUserClient::sSubmitCs(OSObject *target, void *, IOExternalMethodArguments *args) {
+    auto *self = static_cast<AMDGPUBringupUserClient *>(target);
+    if (!self || !self->fProvider ||
+        !args->structureInput || args->structureInputSize < sizeof(AMDGpuSubmitCsIn) ||
+        !args->structureOutput || args->structureOutputSize < sizeof(AMDGpuSubmitCsOut)) {
+        return kIOReturnBadArgument;
+    }
+    const auto *in = static_cast<const AMDGpuSubmitCsIn *>(args->structureInput);
+    auto *out      = static_cast<AMDGpuSubmitCsOut *>(args->structureOutput);
+
+    const IOReturn kr = self->fProvider->submitCsForClient(self, in, out);
+    if (kr == kIOReturnSuccess) {
+        args->structureOutputSize = sizeof(AMDGpuSubmitCsOut);
+    }
+    return kr;
 }
 
 IOReturn AMDGPUBringupUserClient::sGetIpBlocks(OSObject *target, void *, IOExternalMethodArguments *args) {
@@ -920,6 +1326,34 @@ IOReturn AMDGPUBringupUserClient::sGetMemStats(OSObject *target, void *, IOExter
     return kIOReturnSuccess;
 }
 
+IOReturn AMDGPUBringupUserClient::sWaitFence(OSObject *target, void *, IOExternalMethodArguments *args) {
+    auto *self = static_cast<AMDGPUBringupUserClient *>(target);
+    if (!self || !self->fProvider ||
+        !args->structureInput || args->structureInputSize < sizeof(AMDGpuWaitFenceIn) ||
+        !args->structureOutput || args->structureOutputSize < sizeof(AMDGpuWaitFenceOut)) {
+        return kIOReturnBadArgument;
+    }
+    const auto *in = static_cast<const AMDGpuWaitFenceIn *>(args->structureInput);
+    auto *out      = static_cast<AMDGpuWaitFenceOut *>(args->structureOutput);
+
+    const IOReturn kr = self->fProvider->waitFenceForClient(in, out);
+    if (kr == kIOReturnSuccess) {
+        args->structureOutputSize = sizeof(AMDGpuWaitFenceOut);
+    }
+    return kr;
+}
+
+IOReturn AMDGPUBringupUserClient::sGetRingStats(OSObject *target, void *, IOExternalMethodArguments *args) {
+    auto *self = static_cast<AMDGPUBringupUserClient *>(target);
+    if (!self || !self->fProvider || !args->structureOutput ||
+        args->structureOutputSize < sizeof(AMDGpuRingStatsOut)) {
+        return kIOReturnBadArgument;
+    }
+    self->fProvider->fillRingStats(static_cast<AMDGpuRingStatsOut *>(args->structureOutput));
+    args->structureOutputSize = sizeof(AMDGpuRingStatsOut);
+    return kIOReturnSuccess;
+}
+
 IOReturn AMDGPUBringupUserClient::externalMethod(uint32_t selector,
                                                  IOExternalMethodArguments *arguments,
                                                  IOExternalMethodDispatch *dispatch,
@@ -929,13 +1363,15 @@ IOReturn AMDGPUBringupUserClient::externalMethod(uint32_t selector,
     (void)target;
 
     static const IOExternalMethodDispatch kDispatchTable[kSelectorCount] = {
-        { sGetGpuInfo,   0, 0,                          0, sizeof(AMDGpuInfoOut)     },
-        { sAllocBo,      0, sizeof(AMDGpuAllocBoIn),    0, sizeof(AMDGpuAllocBoOut)  },
-        { sSubmitCsStub, 0, kIOUCVariableStructureSize, 0, kIOUCVariableStructureSize },
-        { sGetIpBlocks,  0, sizeof(AMDGpuIpBlocksIn),   0, sizeof(AMDGpuIpBlocksOut) },
-        { sGetFwStatus,  0, 0,                          0, sizeof(AMDGpuFwStatusOut) },
-        { sFreeBo,       0, sizeof(AMDGpuFreeBoIn),     0, 0                         },
-        { sGetMemStats,  0, 0,                          0, sizeof(AMDGpuMemStatsOut) },
+        { sGetGpuInfo,   0, 0,                          0, sizeof(AMDGpuInfoOut)      },
+        { sAllocBo,      0, sizeof(AMDGpuAllocBoIn),    0, sizeof(AMDGpuAllocBoOut)   },
+        { sSubmitCs,     0, sizeof(AMDGpuSubmitCsIn),   0, sizeof(AMDGpuSubmitCsOut)  },
+        { sGetIpBlocks,  0, sizeof(AMDGpuIpBlocksIn),   0, sizeof(AMDGpuIpBlocksOut)  },
+        { sGetFwStatus,  0, 0,                          0, sizeof(AMDGpuFwStatusOut)  },
+        { sFreeBo,       0, sizeof(AMDGpuFreeBoIn),     0, 0                          },
+        { sGetMemStats,  0, 0,                          0, sizeof(AMDGpuMemStatsOut)  },
+        { sWaitFence,    0, sizeof(AMDGpuWaitFenceIn),  0, sizeof(AMDGpuWaitFenceOut) },
+        { sGetRingStats, 0, 0,                          0, sizeof(AMDGpuRingStatsOut) },
     };
 
     if (selector >= kSelectorCount) return kIOReturnBadArgument;

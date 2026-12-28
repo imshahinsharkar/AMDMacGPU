@@ -19,7 +19,9 @@ bool AMDMacGPUFB::init(OSDictionary *dict) {
     bzero(fEdidRaw, sizeof(fEdidRaw));
     bzero(&fEdidSummary, sizeof(fEdidSummary));
     bzero(&fModeTable, sizeof(fModeTable));
-    return true;
+    amdgpuResetDcnFlipState(&fFlipState);
+    fFlipLock = IOLockAlloc();
+    return fFlipLock != nullptr;
 }
 
 IOService *AMDMacGPUFB::probe(IOService *provider, SInt32 *score) {
@@ -87,17 +89,17 @@ void AMDMacGPUFB::writeMmio32(uint32_t dwordReg, uint32_t value) const {
     fMmioBase[dwordReg] = value;
 }
 
-uint32_t AMDMacGPUFB::sAuxRead32(void *ctx, uint32_t dwordReg) {
+uint32_t AMDMacGPUFB::sDcnRead32(void *ctx, uint32_t dwordReg) {
     auto *self = static_cast<AMDMacGPUFB *>(ctx);
     return self ? self->readMmio32(dwordReg) : 0xFFFFFFFFu;
 }
 
-void AMDMacGPUFB::sAuxWrite32(void *ctx, uint32_t dwordReg, uint32_t value) {
+void AMDMacGPUFB::sDcnWrite32(void *ctx, uint32_t dwordReg, uint32_t value) {
     auto *self = static_cast<AMDMacGPUFB *>(ctx);
     if (self) self->writeMmio32(dwordReg, value);
 }
 
-void AMDMacGPUFB::sAuxDelayUs(void *, uint32_t microseconds) {
+void AMDMacGPUFB::sDcnDelayUs(void *, uint32_t microseconds) {
     IODelay(microseconds);
 }
 
@@ -108,6 +110,19 @@ const AMDGpuDisplayMode *AMDMacGPUFB::findMode(IODisplayModeID displayMode) cons
         }
     }
     return nullptr;
+}
+
+bool AMDMacGPUFB::resolveFlipRegs(AMDGpuDcnFlipRegs *out) const {
+    if (!fDmuInfo.valid || !out) return false;
+    const AMDGpuDcnRegProfile *profile = amdgpuSelectDcnProfile(fDmuInfo.major, fDmuInfo.minor);
+    if (!profile) return false;
+    return amdgpuResolveDcnFlipRegs(profile,
+                                    fDmuInfo.baseDword,
+                                    fHasOtgLockOverride,
+                                    fOtgLockOffOverride,
+                                    fHasFlipCtrlOverride,
+                                    fFlipCtrlOffOverride,
+                                    out);
 }
 
 void AMDMacGPUFB::probeDcnReadOnly() {
@@ -183,12 +198,10 @@ bool AMDMacGPUFB::tryLoadInjectedEdid() {
 }
 
 void AMDMacGPUFB::probeEdid() {
-    // Priority 1: Passive zero-MMIO-write EDID from provider or OpenCore DeviceProperties
     if (tryLoadInjectedEdid()) {
         return;
     }
 
-    // Priority 2: Opt-in hardware DCN DP I2C-over-AUX EDID probe
     uint32_t edidProbe = 0u;
     if (!PE_parse_boot_argn("amdgpu_fb_edid_probe", &edidProbe, sizeof(edidProbe)) || edidProbe == 0u) {
         setProperty("FBEdidSource", "none (pass amdgpu_fb_edid_probe=1 or inject AAPL,EDID)");
@@ -211,16 +224,14 @@ void AMDMacGPUFB::probeEdid() {
         return;
     }
 
-    // Resolve DMU segment 2 base (optional boot-arg override or provider property; default 0)
     uint32_t auxSegBase = static_cast<uint32_t>(readProviderUint(fBringupProvider, "IP_DMU_0_0_SEG2"));
     uint32_t auxBaseArg = 0u;
     if (PE_parse_boot_argn("amdgpu_fb_aux_base", &auxBaseArg, sizeof(auxBaseArg))) {
         auxSegBase = auxBaseArg;
     }
 
-    // Scan AUX0..AUX(N-1) or probe a single pinned AUX index via amdgpu_fb_aux_idx=N
-    uint32_t startIdx = 0u;
-    uint32_t endIdx   = profile->auxCount;
+    uint32_t startIdx  = 0u;
+    uint32_t endIdx    = profile->auxCount;
     uint32_t pinnedIdx = 0u;
     if (PE_parse_boot_argn("amdgpu_fb_aux_idx", &pinnedIdx, sizeof(pinnedIdx)) &&
         pinnedIdx < profile->auxCount) {
@@ -228,7 +239,7 @@ void AMDMacGPUFB::probeEdid() {
         endIdx   = pinnedIdx + 1u;
     }
 
-    AMDGpuAuxMmioOps ops { this, sAuxRead32, sAuxWrite32, sAuxDelayUs };
+    AMDGpuAuxMmioOps ops { this, sDcnRead32, sDcnWrite32, sDcnDelayUs };
     AMDGpuAuxStatus lastStatus = kAuxErrDeadMmio;
 
     for (uint32_t idx = startIdx; idx < endIdx; ++idx) {
@@ -252,6 +263,173 @@ void AMDMacGPUFB::probeEdid() {
 
     setProperty("FBEdidSource", "dcn-aux-not-found");
     setProperty("FBAuxStatus", static_cast<uint64_t>(static_cast<int64_t>(lastStatus)), 32);
+}
+
+IOReturn AMDMacGPUFB::stageCrtcTimingForMode(const AMDGpuDisplayMode *mode,
+                                             bool forceDryRun,
+                                             AMDGpuDcnFlipStatus *statusOut) {
+    if (statusOut) *statusOut = kDcnFlipErrInvalidArg;
+    if (!mode || !fFlipLock) return kIOReturnBadArgument;
+
+    AMDGpuCrtcTimingPlan plan {};
+    AMDGpuDcnFlipStatus planStatus = amdgpuBuildCrtcTimingPlan(mode, &plan);
+    if (planStatus != kDcnFlipOk) {
+        IOLockLock(fFlipLock);
+        fFlipState.lastModesetStatus = planStatus;
+        AMDGpuDcnFlipState snap = fFlipState;
+        IOLockUnlock(fFlipLock);
+        publishFlipTelemetry(snap);
+        if (statusOut) *statusOut = planStatus;
+        return kIOReturnUnsupportedMode;
+    }
+
+    const bool useDryRun = forceDryRun || !fAllowHwModeset;
+    AMDGpuDcnFlipRegs regs {};
+    const bool haveRegs = resolveFlipRegs(&regs);
+
+    if (!useDryRun && (!haveRegs || !ensureBar5Mapped(true))) {
+        IOLockLock(fFlipLock);
+        fFlipState.lastStagedPlan    = plan;
+        fFlipState.lastModesetStatus = kDcnFlipErrDeadMmio;
+        AMDGpuDcnFlipState snap = fFlipState;
+        IOLockUnlock(fFlipLock);
+        publishFlipTelemetry(snap);
+        if (statusOut) *statusOut = kDcnFlipErrDeadMmio;
+        return kIOReturnNotReady;
+    }
+
+    AMDGpuDcnMmioOps ops { this, sDcnRead32, sDcnWrite32, sDcnDelayUs };
+
+    IOLockLock(fFlipLock);
+    const AMDGpuDcnFlipStatus st =
+        amdgpuStageCrtcTiming(useDryRun ? nullptr : &ops,
+                              haveRegs ? &regs : nullptr,
+                              &plan,
+                              useDryRun,
+                              &fFlipState);
+    AMDGpuDcnFlipState snap = fFlipState;
+    IOLockUnlock(fFlipLock);
+
+    publishFlipTelemetry(snap);
+    if (statusOut) *statusOut = st;
+
+    if (st == kDcnFlipOk || st == kDcnFlipOkDryRun) {
+        return kIOReturnSuccess;
+    }
+    if (st == kDcnFlipErrInvalidMode) return kIOReturnUnsupportedMode;
+    if (st == kDcnFlipErrDeadMmio)    return kIOReturnNotReady;
+    return kIOReturnIOError;
+}
+
+IOReturn AMDMacGPUFB::flipPrimarySurface(uint64_t surfaceGpuAddr,
+                                         uint32_t rowBytes,
+                                         bool immediate,
+                                         AMDGpuFlipResult *resultOut) {
+    if (!fFlipLock) return kIOReturnNotReady;
+
+    const bool useDryRun = !fAllowHwFlip;
+    AMDGpuDcnFlipRegs regs {};
+    const bool haveRegs = resolveFlipRegs(&regs);
+
+    if (!useDryRun && (!haveRegs || !ensureBar5Mapped(true))) {
+        if (resultOut) {
+            *resultOut        = {};
+            resultOut->status = kDcnFlipErrDeadMmio;
+        }
+        IOLockLock(fFlipLock);
+        fFlipState.lastFlipStatus = kDcnFlipErrDeadMmio;
+        AMDGpuDcnFlipState snap = fFlipState;
+        IOLockUnlock(fFlipLock);
+        publishFlipTelemetry(snap);
+        return kIOReturnNotReady;
+    }
+
+    AMDGpuFlipRequest req {};
+    req.surfaceGpuAddr = surfaceGpuAddr;
+    req.pitchBytes     = rowBytes;
+    req.width          = fGopWidth;
+    req.height         = fGopHeight;
+    req.immediate      = immediate;
+    req.dryRun         = useDryRun;
+
+    // Enforce BAR0 aperture bounds when the probed live GOP surface lies inside BAR0
+    if (fBar0Phys != 0ULL && fBar0Size > 0ULL &&
+        fDcnState.primarySurfaceGpuAddr >= fBar0Phys &&
+        fDcnState.primarySurfaceGpuAddr < (fBar0Phys + fBar0Size)) {
+        req.hasApertureBounds = true;
+        req.apertureBase      = fBar0Phys;
+        req.apertureSize      = fBar0Size;
+    }
+
+    AMDGpuDcnMmioOps ops { this, sDcnRead32, sDcnWrite32, sDcnDelayUs };
+    AMDGpuFlipResult localResult {};
+
+    IOLockLock(fFlipLock);
+    const AMDGpuDcnFlipStatus st =
+        amdgpuFlipPrimarySurface(useDryRun ? nullptr : &ops,
+                                 haveRegs ? &regs : nullptr,
+                                 &req,
+                                 &localResult,
+                                 &fFlipState);
+    AMDGpuDcnFlipState snap = fFlipState;
+    IOLockUnlock(fFlipLock);
+
+    if (resultOut) *resultOut = localResult;
+    publishFlipTelemetry(snap);
+
+    if (st == kDcnFlipOk || st == kDcnFlipOkDryRun) return kIOReturnSuccess;
+    if (st == kDcnFlipErrBusy)                      return kIOReturnBusy;
+    if (st == kDcnFlipErrTimeout)                   return kIOReturnTimeout;
+    if (st == kDcnFlipErrDeadMmio)                  return kIOReturnNotReady;
+    return kIOReturnBadArgument;
+}
+
+void AMDMacGPUFB::runOptionalFlipSelfTest() {
+    if (!fRunFlipSelfTest) {
+        setProperty("DCNFlipSelfTestStatus", "disabled (pass amdgpu_fb_flip_selftest=1 to test)");
+        return;
+    }
+
+    if (!fDcnState.timingValid || fDcnState.primarySurfaceGpuAddr == 0ULL) {
+        setProperty("DCNFlipSelfTestStatus", "skipped (boot with amdgpu_fb_dcn_probe=1 for live surface address)");
+        return;
+    }
+
+    // Same-address flip against the active UEFI GOP primary surface (flicker-free check)
+    AMDGpuFlipResult res {};
+    const IOReturn kr = flipPrimarySurface(fDcnState.primarySurfaceGpuAddr, fGopRowBytes, false, &res);
+    setProperty("DCNFlipSelfTestStatus", amdgpuDcnFlipStatusName(res.status));
+    setProperty("DCNFlipSelfTestWroteHw", res.wroteHardware);
+    setProperty("DCNFlipSelfTestPolls", static_cast<uint64_t>(res.pollIterations), 32);
+    IOLog("AMDMacGPUFB: flip selftest status=%s kr=0x%x hw=%u polls=%u addr=0x%llx\n",
+          amdgpuDcnFlipStatusName(res.status),
+          static_cast<unsigned int>(kr),
+          res.wroteHardware ? 1u : 0u,
+          res.pollIterations,
+          static_cast<unsigned long long>(res.surfaceGpuAddr));
+}
+
+void AMDMacGPUFB::publishFlipTelemetry(const AMDGpuDcnFlipState &snap) {
+    setProperty("DCNFlipMode", fAllowHwFlip ? "hw-live" : "dry-run");
+    setProperty("DCNModesetMode", fAllowHwModeset ? "hw-otg-live" : "dry-run");
+    setProperty("DCNFlipCountDryRun", static_cast<uint64_t>(snap.dryRunFlipCount), 32);
+    setProperty("DCNFlipCountHw", static_cast<uint64_t>(snap.hwFlipCount), 32);
+    setProperty("DCNModesetCountDryRun", static_cast<uint64_t>(snap.dryRunModesetCount), 32);
+    setProperty("DCNModesetCountHw", static_cast<uint64_t>(snap.hwModesetCount), 32);
+    setProperty("DCNLastFlipStatus", amdgpuDcnFlipStatusName(snap.lastFlipStatus));
+    setProperty("DCNLastModesetStatus", amdgpuDcnFlipStatusName(snap.lastModesetStatus));
+    setProperty("DCNLastFlipSurfaceAddr", snap.lastFlipSurfaceAddr, 64);
+
+    if (snap.lastStagedPlan.valid) {
+        setProperty("DCNStaged_ModeID", static_cast<uint64_t>(snap.lastStagedPlan.modeId), 32);
+        setProperty("DCNStaged_HTotalReg", static_cast<uint64_t>(snap.lastStagedPlan.regHTotal), 32);
+        setProperty("DCNStaged_HBlankReg", static_cast<uint64_t>(snap.lastStagedPlan.regHBlankStartEnd), 32);
+        setProperty("DCNStaged_HSyncReg", static_cast<uint64_t>(snap.lastStagedPlan.regHSyncA), 32);
+        setProperty("DCNStaged_VTotalReg", static_cast<uint64_t>(snap.lastStagedPlan.regVTotal), 32);
+        setProperty("DCNStaged_VBlankReg", static_cast<uint64_t>(snap.lastStagedPlan.regVBlankStartEnd), 32);
+        setProperty("DCNStaged_VSyncReg", static_cast<uint64_t>(snap.lastStagedPlan.regVSyncA), 32);
+        setProperty("DCNStaged_PixelClockHz", snap.lastStagedPlan.targetPixelClockHz, 64);
+    }
 }
 
 void AMDMacGPUFB::publishFbTelemetry() {
@@ -311,6 +489,18 @@ void AMDMacGPUFB::publishFbTelemetry() {
                  m.isPreferred ? " [pref]" : "");
         setProperty(keyBuf, valBuf);
     }
+
+    AMDGpuDcnFlipRegs regs {};
+    if (resolveFlipRegs(&regs)) {
+        setProperty("DCN_OTG0_LockReg", static_cast<uint64_t>(regs.otg0MasterUpdateLock), 32);
+        setProperty("DCN_HUBP0_FlipCtrlReg", static_cast<uint64_t>(regs.hubp0FlipControl), 32);
+    }
+    setProperty("DCNModesetNote", "M4C stages OTG0 timings only; DCCG pixel clock/PHY reprogram not yet implemented");
+
+    IOLockLock(fFlipLock);
+    AMDGpuDcnFlipState snap = fFlipState;
+    IOLockUnlock(fFlipLock);
+    publishFlipTelemetry(snap);
 }
 
 IOReturn AMDMacGPUFB::enableController() {
@@ -319,12 +509,29 @@ IOReturn AMDMacGPUFB::enableController() {
         return kIOReturnNoDevice;
     }
 
-    uint32_t softSet = 0u;
-    if (PE_parse_boot_argn("amdgpu_fb_allow_soft_modeset", &softSet, sizeof(softSet)) && softSet != 0u) {
+    uint32_t optVal = 0u;
+    if (PE_parse_boot_argn("amdgpu_fb_allow_soft_modeset", &optVal, sizeof(optVal)) && optVal != 0u) {
         fAllowSoftSet = true;
     }
+    optVal = 0u;
+    if (PE_parse_boot_argn("amdgpu_fb_dcn_flip_enable", &optVal, sizeof(optVal)) && optVal != 0u) {
+        fAllowHwFlip = true;
+    }
+    optVal = 0u;
+    if (PE_parse_boot_argn("amdgpu_fb_dcn_modeset", &optVal, sizeof(optVal)) && optVal != 0u) {
+        fAllowHwModeset = true;
+    }
+    optVal = 0u;
+    if (PE_parse_boot_argn("amdgpu_fb_flip_selftest", &optVal, sizeof(optVal)) && optVal != 0u) {
+        fRunFlipSelfTest = true;
+    }
+    if (PE_parse_boot_argn("amdgpu_fb_otg_lock_off", &fOtgLockOffOverride, sizeof(fOtgLockOffOverride))) {
+        fHasOtgLockOverride = true;
+    }
+    if (PE_parse_boot_argn("amdgpu_fb_flip_ctrl_off", &fFlipCtrlOffOverride, sizeof(fFlipCtrlOffOverride))) {
+        fHasFlipCtrlOverride = true;
+    }
 
-    // 1. Read hardware geometry published by AMDGPUBringup (zero cross-kext symbol coupling)
     fDeviceId   = static_cast<uint32_t>(readProviderUint(fBringupProvider, "PCIDeviceID"));
     fVramSizeMB = static_cast<uint32_t>(readProviderUint(fBringupProvider, "VRAMSizeMB"));
     fBar0Phys   = readProviderUint(fBringupProvider, "BAR0Phys");
@@ -336,7 +543,6 @@ IOReturn AMDMacGPUFB::enableController() {
         amdgpuParseDmuPropString(dmuProp->getCStringNoCopy(), &fDmuInfo);
     }
 
-    // 2. Inherit active UEFI GOP linear framebuffer geometry via IOPlatformExpert
     PE_Video bootVideo {};
     if (getPlatform() && getPlatform()->getConsoleInfo(&bootVideo) == kIOReturnSuccess &&
         bootVideo.v_baseAddr != 0 && bootVideo.v_width > 0 && bootVideo.v_height > 0) {
@@ -376,11 +582,9 @@ IOReturn AMDMacGPUFB::enableController() {
         fVramRange->retain();
     }
 
-    // 3. Opt-in read-only DCN OTG0/HUBP0 display probe + passive/AUX EDID acquisition
     probeDcnReadOnly();
     probeEdid();
 
-    // 4. Build dynamic multi-mode table anchored by Mode ID 1 (active GOP)
     amdgpuBuildModeTable(fGopWidth,
                          fGopHeight,
                          fGopRowBytes,
@@ -391,11 +595,19 @@ IOReturn AMDMacGPUFB::enableController() {
                          &fModeTable);
     fCurrentModeId = kAMDMacGPUDefaultModeID;
 
+    // Stage Mode 1 (safe GOP) CRTC timing plan in dry-run for IORegistry telemetry
+    if (fModeTable.count > 0u && fModeTable.modes[0].hasDetailedTiming) {
+        (void)stageCrtcTimingForMode(&fModeTable.modes[0], true, nullptr);
+    }
+
+    runOptionalFlipSelfTest();
     publishFbTelemetry();
 
-    IOLog("AMDMacGPUFB: enabled dev=0x%04x gop=%ux%u@%uHz edid=%u(%zuB) modes=%u aux=%d\n",
+    IOLog("AMDMacGPUFB: enabled dev=0x%04x gop=%ux%u@%uHz edid=%u(%zuB) modes=%u flip=%s modeset=%s\n",
           fDeviceId, fGopWidth, fGopHeight, fRefreshHz,
-          fEdidValid ? 1u : 0u, fEdidLen, fModeTable.count, fAuxChannelUsed);
+          fEdidValid ? 1u : 0u, fEdidLen, fModeTable.count,
+          fAllowHwFlip ? "hw" : "dry-run",
+          fAllowHwModeset ? "hw" : "dry-run");
     return kIOReturnSuccess;
 }
 
@@ -501,10 +713,26 @@ IOReturn AMDMacGPUFB::setDisplayMode(IODisplayModeID displayMode, IOIndex depth)
         return kIOReturnUnsupportedMode;
     }
 
-    // Protect live hardware scanout until Milestone 4C implements DCN CRTC/DCCG reprogramming
     if (m->isSafeGopMode) {
+        if (m->hasDetailedTiming) {
+            (void)stageCrtcTimingForMode(m, true, nullptr);
+        }
         fCurrentModeId = displayMode;
         return kIOReturnSuccess;
+    }
+
+    // Opt-in live OTG0 timing staging when explicitly enabled via amdgpu_fb_dcn_modeset=1
+    if (fAllowHwModeset && m->hasDetailedTiming) {
+        const IOReturn kr = stageCrtcTimingForMode(m, false, nullptr);
+        if (kr == kIOReturnSuccess) {
+            fCurrentModeId = displayMode;
+        }
+        return kr;
+    }
+
+    // Stage timing dry-run for inspection without touching live hardware registers
+    if (m->hasDetailedTiming) {
+        (void)stageCrtcTimingForMode(m, true, nullptr);
     }
 
     if (fAllowSoftSet && m->width <= fGopWidth && m->height <= fGopHeight) {
@@ -664,5 +892,9 @@ void AMDMacGPUFB::stop(IOService *provider) {
 }
 
 void AMDMacGPUFB::free() {
+    if (fFlipLock) {
+        IOLockFree(fFlipLock);
+        fFlipLock = nullptr;
+    }
     super::free();
 }

@@ -28,7 +28,10 @@ enum AMDGpuModeSource : uint8_t {
 };
 
 // DCN OTG0 & HUBP0 register dword offsets relative to IP Discovery DMU baseAddresses[0]
-// (derived from Linux drivers/gpu/drm/amd/include/asic_reg/dcn/ headers)
+// (derived from Linux drivers/gpu/drm/amd/include/asic_reg/dcn/ headers).
+// Note: otg0MasterUpdateLock, otg0BlankControl, and hubp0FlipControl are nominal baseline
+// offsets that vary across steppings; verify against your target ASIC's dcn_*_offset.h
+// (or override via amdgpu_fb_otg_lock_off / amdgpu_fb_flip_ctrl_off) before live writes.
 struct AMDGpuDcnRegProfile {
     AMDGpuDcnGen gen;
     const char  *name;
@@ -42,9 +45,12 @@ struct AMDGpuDcnRegProfile {
     uint32_t     hubp0SurfAddrLow;
     uint32_t     hubp0SurfAddrHigh;
     uint32_t     hubp0SurfConfig;
-    uint32_t     aux0ControlOffset; // Relative to DMU segment 2 base
+    uint32_t     aux0ControlOffset;    // Relative to DMU segment 2 base
     uint32_t     auxStrideDwords;
     uint32_t     auxCount;
+    uint32_t     otg0MasterUpdateLock; // M4C: OTG0_OTG_MASTER_UPDATE_LOCK (nominal)
+    uint32_t     otg0BlankControl;     // M4C: OTG0_OTG_BLANK_CONTROL (nominal)
+    uint32_t     hubp0FlipControl;     // M4C: HUBP0_DCSURF_FLIP_CONTROL (nominal)
 };
 
 static constexpr AMDGpuDcnRegProfile kDcnProfiles[] = {
@@ -55,6 +61,7 @@ static constexpr AMDGpuDcnRegProfile kDcnProfiles[] = {
         0x1B86u, 0x1B87u, 0x1B88u,
         0x05F9u, 0x05FAu, 0x05E2u,
         0x1F50u, 0x001Cu, 4u,
+        0x1BBCu, 0x1B8Eu, 0x0620u,
     },
     // DCN 3.0.x (Navi 2x)
     {
@@ -63,6 +70,7 @@ static constexpr AMDGpuDcnRegProfile kDcnProfiles[] = {
         0x1B86u, 0x1B87u, 0x1B88u,
         0x05F9u, 0x05FAu, 0x05E2u,
         0x1F50u, 0x001Cu, 6u,
+        0x1BBCu, 0x1B8Eu, 0x0620u,
     },
     // DCN 3.1.x (Rembrandt / Phoenix APUs)
     {
@@ -71,6 +79,7 @@ static constexpr AMDGpuDcnRegProfile kDcnProfiles[] = {
         0x1B86u, 0x1B87u, 0x1B88u,
         0x05F9u, 0x05FAu, 0x05E2u,
         0x1F50u, 0x001Cu, 5u,
+        0x1BBCu, 0x1B8Eu, 0x0620u,
     },
     // DCN 3.2.x (Navi 31 / Navi 32 / Navi 33)
     {
@@ -79,6 +88,7 @@ static constexpr AMDGpuDcnRegProfile kDcnProfiles[] = {
         0x2086u, 0x2087u, 0x2088u,
         0x066Cu, 0x066Du, 0x0655u,
         0x1F50u, 0x001Cu, 5u,
+        0x20BCu, 0x208Eu, 0x0693u,
     },
     // DCN 4.0.x (Navi 48 / RDNA 4)
     {
@@ -87,6 +97,7 @@ static constexpr AMDGpuDcnRegProfile kDcnProfiles[] = {
         0x2086u, 0x2087u, 0x2088u,
         0x066Cu, 0x066Du, 0x0655u,
         0x1F50u, 0x001Cu, 5u,
+        0x20BCu, 0x208Eu, 0x0693u,
     },
 };
 
@@ -258,7 +269,6 @@ static inline void addOrMergeMode(AMDGpuModeTable *table, const AMDGpuDisplayMod
     for (uint32_t i = 0; i < table->count; ++i) {
         AMDGpuDisplayMode &cur = table->modes[i];
         if (cur.width == cand.width && cur.height == cand.height && cur.refreshHz == cand.refreshHz) {
-            // Upgrade existing GOP or approximate mode with exact DTD timings
             if (!cur.hasDetailedTiming && cand.hasDetailedTiming) {
                 cur.hBlank            = cand.hBlank;
                 cur.vBlank            = cand.vBlank;
@@ -471,7 +481,6 @@ static inline void amdgpuBuildModeTable(uint32_t gopWidth,
     if (!out) return;
     out->count = 0u;
 
-    // 1. Always anchor Mode ID 1 to the active UEFI GOP geometry
     AMDGpuDisplayMode gopMode {};
     gopMode.modeId        = 1u;
     gopMode.width         = gopWidth;
@@ -495,13 +504,11 @@ static inline void amdgpuBuildModeTable(uint32_t gopWidth,
     }
     out->modes[out->count++] = gopMode;
 
-    // Validate Block 0 before extracting EDID modes
     AMDGpuEdidSummary summary {};
     if (!edid || edidLen < 128u || !amdgpuParseEdidBlock0(edid, edidLen, &summary)) {
         return;
     }
 
-    // 2. Block 0 Detailed Timing Descriptors (4 slots: offsets 54, 72, 90, 108)
     for (size_t i = 0; i < 4u; ++i) {
         AMDGpuDisplayMode dtdMode {};
         if (amdgpu_dcn_detail::decodeEdidDtd(edid + 54u + i * 18u, kModeSourceEdidDtd, i == 0u, &dtdMode)) {
@@ -509,9 +516,8 @@ static inline void amdgpuBuildModeTable(uint32_t gopWidth,
         }
     }
 
-    // 3. Optional CEA-861 Extension Block 1 DTDs (tag 0x02 at byte 128)
     if (edidLen >= 256u && edid[128] == 0x02u && amdgpuValidateEdidChecksum(edid + 128u)) {
-        const uint8_t dtdStart = edid[130]; // Byte 2 of CEA block: offset where DTDs begin
+        const uint8_t dtdStart = edid[130];
         if (dtdStart >= 4u && dtdStart <= 127u) {
             for (size_t off = dtdStart; off + 18u <= 127u; off += 18u) {
                 AMDGpuDisplayMode ceaMode {};
@@ -522,7 +528,6 @@ static inline void amdgpuBuildModeTable(uint32_t gopWidth,
         }
     }
 
-    // 4. Block 0 Standard Timings (8 pairs starting at byte 38)
     for (size_t i = 0; i < 8u; ++i) {
         const uint8_t b0 = edid[38u + i * 2u];
         const uint8_t b1 = edid[39u + i * 2u];
@@ -533,10 +538,10 @@ static inline void amdgpuBuildModeTable(uint32_t gopWidth,
         const uint32_t hz = (static_cast<uint32_t>(b1) & 0x3Fu) + 60u;
         uint32_t h = 0u;
         switch (aspect) {
-            case 0u: h = (summary.edidRevision >= 3u) ? (w * 10u) / 16u : w; break; // 16:10 (EDID 1.3+)
-            case 1u: h = (w * 3u) / 4u; break;                                      // 4:3
-            case 2u: h = (w * 4u) / 5u; break;                                      // 5:4
-            case 3u: h = (w * 9u) / 16u; break;                                     // 16:9
+            case 0u: h = (summary.edidRevision >= 3u) ? (w * 10u) / 16u : w; break;
+            case 1u: h = (w * 3u) / 4u; break;
+            case 2u: h = (w * 4u) / 5u; break;
+            case 3u: h = (w * 9u) / 16u; break;
             default: break;
         }
         if (w < 640u || w > 7680u || h < 480u || h > 4320u) continue;
@@ -550,7 +555,6 @@ static inline void amdgpuBuildModeTable(uint32_t gopWidth,
         amdgpu_dcn_detail::addOrMergeMode(out, stdMode);
     }
 
-    // 5. Block 0 Established Timings (classic safe 60 Hz modes, bytes 35..37)
     struct EstEntry { uint8_t byteIdx; uint8_t mask; uint32_t w; uint32_t h; uint32_t hz; };
     static constexpr EstEntry kEstModes[] = {
         { 36u, 0x08u, 1024u, 768u, 60u },

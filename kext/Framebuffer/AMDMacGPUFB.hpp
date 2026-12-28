@@ -5,10 +5,12 @@
 #define AMDMACGPU_FB_HPP
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include "AMDGPUDcnAux.hpp"
+#include "AMDGPUDcnFlip.hpp"
 #include "AMDGPUDcnProbe.hpp"
 
 static constexpr IODisplayModeID kAMDMacGPUDefaultModeID = 1;
@@ -68,6 +70,15 @@ public:
                                 UInt8 *data,
                                 IOByteCount *length) override;
 
+    // Milestone 4C: opt-in HUBP0 primary surface page-flip & OTG0 timing staging API
+    IOReturn        stageCrtcTimingForMode(const AMDGpuDisplayMode *mode,
+                                           bool forceDryRun,
+                                           AMDGpuDcnFlipStatus *statusOut);
+    IOReturn        flipPrimarySurface(uint64_t surfaceGpuAddr,
+                                       uint32_t rowBytes,
+                                       bool immediate,
+                                       AMDGpuFlipResult *resultOut);
+
 private:
     IOService          *fBringupProvider = nullptr;
     IODeviceMemory     *fFbAperture      = nullptr;
@@ -75,6 +86,7 @@ private:
     IOMemoryDescriptor *fBar5Desc        = nullptr;
     IOMemoryMap        *fBar5Map         = nullptr;
     volatile uint32_t  *fMmioBase        = nullptr;
+    IOLock             *fFlipLock        = nullptr;
     bool                fBar5Writable    = false;
 
     // Provider properties read from AMDGPUBringup
@@ -106,18 +118,31 @@ private:
     AMDGpuEdidSummary    fEdidSummary {};
     AMDGpuModeTable      fModeTable {};
 
+    // Milestone 4C: opt-in HUBP0 page-flip & OTG0 CRTC timing staging state
+    bool                 fAllowHwFlip          = false;
+    bool                 fAllowHwModeset       = false;
+    bool                 fRunFlipSelfTest      = false;
+    bool                 fHasOtgLockOverride   = false;
+    bool                 fHasFlipCtrlOverride  = false;
+    uint32_t             fOtgLockOffOverride   = 0u;
+    uint32_t             fFlipCtrlOffOverride  = 0u;
+    AMDGpuDcnFlipState   fFlipState {};
+
     static uint64_t readProviderUint(IOService *provider, const char *key);
-    static uint32_t sAuxRead32(void *ctx, uint32_t dwordReg);
-    static void     sAuxWrite32(void *ctx, uint32_t dwordReg, uint32_t value);
-    static void     sAuxDelayUs(void *ctx, uint32_t microseconds);
+    static uint32_t sDcnRead32(void *ctx, uint32_t dwordReg);
+    static void     sDcnWrite32(void *ctx, uint32_t dwordReg, uint32_t value);
+    static void     sDcnDelayUs(void *ctx, uint32_t microseconds);
 
     bool                     ensureBar5Mapped(bool needWrite);
     uint32_t                 readMmio32(uint32_t dwordReg) const;
     void                     writeMmio32(uint32_t dwordReg, uint32_t value) const;
     const AMDGpuDisplayMode *findMode(IODisplayModeID displayMode) const;
+    bool                     resolveFlipRegs(AMDGpuDcnFlipRegs *out) const;
     bool                     tryLoadInjectedEdid();
     void                     probeDcnReadOnly();
     void                     probeEdid();
+    void                     runOptionalFlipSelfTest();
+    void                     publishFlipTelemetry(const AMDGpuDcnFlipState &snap);
     void                     publishFbTelemetry();
 };
 

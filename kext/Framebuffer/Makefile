@@ -30,7 +30,7 @@ all: $(MACOS_DIR)/$(KEXT_NAME) audit
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/AMDMacGPUFB.o: AMDMacGPUFB.cpp AMDMacGPUFB.hpp AMDGPUDcnProbe.hpp AMDGPUDcnAux.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/AMDMacGPUFB.o: AMDMacGPUFB.cpp AMDMacGPUFB.hpp AMDGPUDcnProbe.hpp AMDGPUDcnAux.hpp AMDGPUDcnFlip.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/fb_kmod_info.o: kmod_info.c | $(BUILD_DIR)

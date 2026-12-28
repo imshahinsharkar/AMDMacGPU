@@ -20,15 +20,24 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
 
       - name: Checkout MacKernelSDK
         uses: actions/checkout@v4
         with:
           repository: acidanthera/MacKernelSDK
           path: MacKernelSDK
+          clean: true
 
       - name: Run C++ host unit tests (IP Discovery + SMN/FW + Allocator + PM4 Ring + HW Init/M6 + DCN Probe/AUX/Flip)
         run: |
+          set -euo pipefail
+          echo "Commit: $(git rev-parse --short HEAD)"
+          rm -f /tmp/ip_discovery_test /tmp/smn_status_test /tmp/allocator_test \
+                /tmp/pm4_ring_test /tmp/hw_init_test /tmp/dcn_probe_test \
+                /tmp/dcn_aux_test /tmp/dcn_flip_test
+
           clang++ -std=c++17 -Wall -Wextra -Werror tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
           /tmp/ip_discovery_test
           clang++ -std=c++17 -Wall -Wextra -Werror tests/smn_status_test.cpp -o /tmp/smn_status_test
@@ -56,17 +65,19 @@ jobs:
 
       - name: Test Rust bridge, C11 libdrm shim, and Objective-C Metal bundle (native)
         run: |
-          cd userspace/metal-bundle
-          cargo test
-          cargo build --release --lib
-          clang -std=c11 -Wall -Wextra -Werror \
-            -Iinclude \
-            ../../tests/drm_shim_c_test.c \
-            target/release/libamdmacgpu_metal_bridge.a \
-            -framework IOKit -framework CoreFoundation \
-            -o /tmp/drm_shim_c_test
-          /tmp/drm_shim_c_test
-          cd ../..
+          set -euo pipefail
+          (
+            cd userspace/metal-bundle
+            cargo test
+            cargo build --release --lib
+            clang -std=c11 -Wall -Wextra -Werror \
+              -Iinclude \
+              ../../tests/drm_shim_c_test.c \
+              target/release/libamdmacgpu_metal_bridge.a \
+              -framework IOKit -framework CoreFoundation \
+              -o /tmp/drm_shim_c_test
+            /tmp/drm_shim_c_test
+          )
           make -C userspace/metal-bundle/bundle \
             ARCH="$(uname -m)" \
             RUST_LIB="$PWD/userspace/metal-bundle/target/release/libamdmacgpu_metal_bridge.a" \
@@ -79,12 +90,14 @@ jobs:
 
       - name: Cross-build x86_64 CLI, libdrm shim, and AMDMacGPUMetal.bundle
         run: |
-          cd userspace/metal-bundle
-          rustup target add x86_64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin --lib --bin amdgpu-probe
-          file target/x86_64-apple-darwin/release/amdgpu-probe
-          file target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib
-          cd ../..
+          set -euo pipefail
+          (
+            cd userspace/metal-bundle
+            rustup target add x86_64-apple-darwin
+            cargo build --release --target x86_64-apple-darwin --lib --bin amdgpu-probe
+            file target/x86_64-apple-darwin/release/amdgpu-probe
+            file target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib
+          )
           make -C userspace/metal-bundle/bundle \
             ARCH=x86_64 \
             RUST_LIB="$PWD/userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.a" \
@@ -92,6 +105,7 @@ jobs:
 
       - name: Package Darwin libdrm_amdgpu shim & verify Mesa RADV build scaffold
         run: |
+          set -euo pipefail
           mkdir -p build/libdrm-amdgpu-darwin/lib build/libdrm-amdgpu-darwin/include/libdrm
           cp userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib build/libdrm-amdgpu-darwin/lib/
           cp userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.a build/libdrm-amdgpu-darwin/lib/
@@ -123,7 +137,7 @@ jobs:
       - name: Upload Darwin libdrm_amdgpu Shim Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: libdrm-amdgpu-darwin-x86_64
+          name: libdrm-amdgpu-darwin-x86_4
           path: build/libdrm-amdgpu-darwin
 
       - name: Upload AMDMacGPUMetal.bundle & Interpose Hook Artifact
@@ -137,6 +151,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
 
       - name: Ensure Rust >= 1.98 (required by metal2vulkan)
         run: |
@@ -168,6 +184,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
 
       - name: Install Meson, Ninja, pkg-config, and Python Mako/PyYAML
         run: |

@@ -18,6 +18,9 @@ NS_ASSUME_NONNULL_BEGIN
 @class AMDMacGPUMTLCommandQueue;
 @class AMDMacGPUMTLCommandBuffer;
 @class AMDMacGPUMTLLibrary;
+@class AMDMacGPUMTLFunction;
+@class AMDMacGPUMTLComputePipelineState;
+@class AMDMacGPUMTLComputeCommandEncoder;
 
 @interface AMDMacGPUMTLDevice : NSObject
 
@@ -42,6 +45,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable AMDMacGPUMTLCommandQueue *)newCommandQueue;
 - (nullable AMDMacGPUMTLLibrary *)newLibraryWithData:(dispatch_data_t)data
                                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable AMDMacGPUMTLComputePipelineState *)
+    newComputePipelineStateWithFunction:(AMDMacGPUMTLFunction *)computeFunction
+                                  error:(NSError * _Nullable * _Nullable)error;
 
 @end
 
@@ -74,8 +80,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) MTLCommandBufferStatus status;
 @property (nonatomic, readonly, nullable) NSError *error;
 @property (nonatomic, readonly) uint64_t submittedFenceSeq;
+@property (nonatomic, readonly) uint32_t dispatchCount;
+@property (nonatomic, readonly) uint32_t executionBackendFlags;
 @property (nonatomic, copy, nullable) NSString *label;
 
+- (nullable AMDMacGPUMTLComputeCommandEncoder *)computeCommandEncoder;
 - (void)enqueue;
 - (void)commit;
 - (void)waitUntilScheduled;
@@ -88,6 +97,51 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) AMDMacGPUMTLDevice *device;
 @property (nonatomic, readonly, copy) NSArray<NSString *> *functionNames;
 @property (nonatomic, copy, nullable) NSString *label;
+
+- (nullable AMDMacGPUMTLFunction *)newFunctionWithName:(NSString *)functionName;
+
+@end
+
+@interface AMDMacGPUMTLFunction : NSObject
+
+@property (nonatomic, readonly) AMDMacGPUMTLDevice *device;
+@property (nonatomic, readonly, copy) NSString *name;
+@property (nonatomic, readonly) MTLFunctionType functionType;
+@property (nonatomic, copy, nullable) NSString *label;
+
+@end
+
+@interface AMDMacGPUMTLComputePipelineState : NSObject
+
+@property (nonatomic, readonly) AMDMacGPUMTLDevice *device;
+@property (nonatomic, readonly) NSUInteger maxTotalThreadsPerThreadgroup;
+@property (nonatomic, readonly) NSUInteger threadExecutionWidth;
+@property (nonatomic, readonly) NSUInteger staticThreadgroupMemoryLength;
+@property (nonatomic, readonly) uint32_t pipelineFlags;
+@property (nonatomic, readonly) uint32_t spirvWordCount;
+@property (nonatomic, copy, nullable) NSString *label;
+
+@end
+
+@interface AMDMacGPUMTLComputeCommandEncoder : NSObject
+
+@property (nonatomic, readonly) AMDMacGPUMTLDevice *device;
+@property (nonatomic, copy, nullable) NSString *label;
+
+- (void)setComputePipelineState:(AMDMacGPUMTLComputePipelineState *)state;
+- (void)setBuffer:(nullable AMDMacGPUMTLBuffer *)buffer
+           offset:(NSUInteger)offset
+          atIndex:(NSUInteger)index;
+- (void)setBytes:(const void *)bytes
+          length:(NSUInteger)length
+         atIndex:(NSUInteger)index;
+- (void)setThreadgroupMemoryLength:(NSUInteger)length
+                           atIndex:(NSUInteger)index;
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+       threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)dispatchThreads:(MTLSize)threadsPerGrid
+  threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)endEncoding;
 
 @end
 

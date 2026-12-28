@@ -150,12 +150,13 @@ jobs:
         with:
           workspaces: userspace/metal-bundle
 
-      - name: Run Metal AIR -> Vulkan SPIR-V translation & spirv-val harness
+      - name: Run Metal AIR -> Vulkan SPIR-V & Compute Pipeline Runtime Tests
         working-directory: userspace/metal-bundle
         env:
           AMDMACGPU_REQUIRE_SPIRV_VAL: "1"
         run: |
           cargo test --features air-translate --test air_to_spirv -- --nocapture
+          cargo test --features air-translate --lib metal_runtime::tests -- --nocapture
 
   mesa-radv-darwin:
     if: github.event_name == 'workflow_dispatch' && inputs.build_mesa_radv == true

@@ -21,6 +21,7 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
 @end
 
 @interface AMDMacGPUMTLBuffer () {
+@public
     AMDMacGPUMTLDevice *_device;
     amdmacgpu_mtl_buffer_t _runtimeBuf;
 }
@@ -38,6 +39,7 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
 @end
 
 @interface AMDMacGPUMTLCommandBuffer () {
+@public
     AMDMacGPUMTLCommandQueue *_queue;
     amdmacgpu_mtl_command_buffer_t _runtimeCmd;
     MTLCommandBufferStatus _status;
@@ -49,12 +51,42 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
 @end
 
 @interface AMDMacGPUMTLLibrary () {
+@public
     AMDMacGPUMTLDevice *_device;
     amdmacgpu_mtl_library_t _runtimeLib;
     NSArray<NSString *> *_functionNames;
 }
 - (nullable instancetype)initWithDevice:(AMDMacGPUMTLDevice *)device
                          runtimeLibrary:(amdmacgpu_mtl_library_t)runtimeLib;
+@end
+
+@interface AMDMacGPUMTLFunction () {
+@public
+    AMDMacGPUMTLLibrary *_library;
+    amdmacgpu_mtl_function_t _runtimeFunc;
+    NSString *_fnName;
+}
+- (nullable instancetype)initWithLibrary:(AMDMacGPUMTLLibrary *)library
+                         runtimeFunction:(amdmacgpu_mtl_function_t)runtimeFunc;
+@end
+
+@interface AMDMacGPUMTLComputePipelineState () {
+@public
+    AMDMacGPUMTLDevice *_device;
+    amdmacgpu_mtl_compute_pipeline_t _runtimePso;
+    struct amdmacgpu_mtl_compute_pipeline_info _psoInfo;
+}
+- (nullable instancetype)initWithDevice:(AMDMacGPUMTLDevice *)device
+                        runtimePipeline:(amdmacgpu_mtl_compute_pipeline_t)runtimePso;
+@end
+
+@interface AMDMacGPUMTLComputeCommandEncoder () {
+    AMDMacGPUMTLCommandBuffer *_cmdBuffer;
+    amdmacgpu_mtl_compute_encoder_t _runtimeEnc;
+    BOOL _ended;
+}
+- (nullable instancetype)initWithCommandBuffer:(AMDMacGPUMTLCommandBuffer *)cmdBuffer
+                                runtimeEncoder:(amdmacgpu_mtl_compute_encoder_t)runtimeEnc;
 @end
 
 // ============================================================================
@@ -190,7 +222,7 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
 
     amdmacgpu_mtl_library_t raw =
         amdmacgpu_mtl_library_create_from_data(_runtimeDev, (const uint8_t *)mapPtr, mapSize);
-    (void)mapped; // Keep mapped dispatch_data alive across library parse
+    (void)mapped;
 
     if (!raw) {
         if (error) {
@@ -202,6 +234,32 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
     }
 
     return [[AMDMacGPUMTLLibrary alloc] initWithDevice:self runtimeLibrary:raw];
+}
+
+- (nullable AMDMacGPUMTLComputePipelineState *)
+    newComputePipelineStateWithFunction:(AMDMacGPUMTLFunction *)computeFunction
+                                  error:(NSError * _Nullable * _Nullable)error {
+    if (!computeFunction || !computeFunction->_runtimeFunc) {
+        if (error) {
+            *error = [NSError errorWithDomain:kAMDMacGPUMetalErrorDomain
+                                         code:4
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Invalid MTLFunction passed to newComputePipelineStateWithFunction" }];
+        }
+        return nil;
+    }
+
+    amdmacgpu_mtl_compute_pipeline_t raw =
+        amdmacgpu_mtl_compute_pipeline_create(_runtimeDev, computeFunction->_runtimeFunc);
+    if (!raw) {
+        if (error) {
+            *error = [NSError errorWithDomain:kAMDMacGPUMetalErrorDomain
+                                         code:5
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Failed to compile compute pipeline state via metal2vulkan" }];
+        }
+        return nil;
+    }
+
+    return [[AMDMacGPUMTLComputePipelineState alloc] initWithDevice:self runtimePipeline:raw];
 }
 
 @end
@@ -255,7 +313,7 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
 }
 
 - (void)didModifyRange:(NSRange)range {
-    (void)range; // GTT BOs are cache-coherent/snooped on x86_64
+    (void)range;
 }
 
 @end
@@ -362,6 +420,20 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
     return _fenceSeq;
 }
 
+- (uint32_t)dispatchCount {
+    return amdmacgpu_mtl_command_buffer_dispatch_count(_runtimeCmd);
+}
+
+- (uint32_t)executionBackendFlags {
+    return amdmacgpu_mtl_command_buffer_backend_flags(_runtimeCmd);
+}
+
+- (nullable AMDMacGPUMTLComputeCommandEncoder *)computeCommandEncoder {
+    amdmacgpu_mtl_compute_encoder_t raw = amdmacgpu_mtl_compute_encoder_create(_runtimeCmd);
+    if (!raw) return nil;
+    return [[AMDMacGPUMTLComputeCommandEncoder alloc] initWithCommandBuffer:self runtimeEncoder:raw];
+}
+
 - (void)enqueue {
     if (_status == MTLCommandBufferStatusNotEnqueued) {
         _status = MTLCommandBufferStatusEnqueued;
@@ -408,7 +480,7 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
 @end
 
 // ============================================================================
-// AMDMacGPUMTLLibrary
+// AMDMacGPUMTLLibrary & AMDMacGPUMTLFunction
 // ============================================================================
 
 @implementation AMDMacGPUMTLLibrary
@@ -455,6 +527,223 @@ static NSString *const kAMDMacGPUMetalErrorDomain = @"org.amdmacgpu.MetalBundle"
 
 - (NSArray<NSString *> *)functionNames {
     return _functionNames;
+}
+
+- (nullable AMDMacGPUMTLFunction *)newFunctionWithName:(NSString *)functionName {
+    if (!functionName || functionName.length == 0) return nil;
+    amdmacgpu_mtl_function_t raw =
+        amdmacgpu_mtl_library_new_function(_runtimeLib, functionName.UTF8String);
+    if (!raw) return nil;
+    return [[AMDMacGPUMTLFunction alloc] initWithLibrary:self runtimeFunction:raw];
+}
+
+@end
+
+@implementation AMDMacGPUMTLFunction
+
+- (nullable instancetype)initWithLibrary:(AMDMacGPUMTLLibrary *)library
+                         runtimeFunction:(amdmacgpu_mtl_function_t)runtimeFunc {
+    self = [super init];
+    if (!self) {
+        amdmacgpu_mtl_function_destroy(runtimeFunc);
+        return nil;
+    }
+    _library = library;
+    _runtimeFunc = runtimeFunc;
+    const char *cName = amdmacgpu_mtl_function_get_name(runtimeFunc);
+    _fnName = cName ? [NSString stringWithUTF8String:cName] : @"";
+    return self;
+}
+
+- (void)dealloc {
+    if (_runtimeFunc) {
+        amdmacgpu_mtl_function_destroy(_runtimeFunc);
+        _runtimeFunc = NULL;
+    }
+}
+
+- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
+    if (aProtocol == @protocol(MTLFunction)) {
+        return YES;
+    }
+    return [super conformsToProtocol:aProtocol];
+}
+
+- (AMDMacGPUMTLDevice *)device {
+    return _library.device;
+}
+
+- (NSString *)name {
+    return _fnName;
+}
+
+- (MTLFunctionType)functionType {
+    return MTLFunctionTypeKernel;
+}
+
+@end
+
+// ============================================================================
+// AMDMacGPUMTLComputePipelineState
+// ============================================================================
+
+@implementation AMDMacGPUMTLComputePipelineState
+
+- (nullable instancetype)initWithDevice:(AMDMacGPUMTLDevice *)device
+                        runtimePipeline:(amdmacgpu_mtl_compute_pipeline_t)runtimePso {
+    self = [super init];
+    if (!self) {
+        amdmacgpu_mtl_compute_pipeline_destroy(runtimePso);
+        return nil;
+    }
+    _device = device;
+    _runtimePso = runtimePso;
+    if (amdmacgpu_mtl_compute_pipeline_get_info(runtimePso, &_psoInfo) != 0) {
+        amdmacgpu_mtl_compute_pipeline_destroy(runtimePso);
+        _runtimePso = NULL;
+        return nil;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_runtimePso) {
+        amdmacgpu_mtl_compute_pipeline_destroy(_runtimePso);
+        _runtimePso = NULL;
+    }
+}
+
+- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
+    if (aProtocol == @protocol(MTLComputePipelineState)) {
+        return YES;
+    }
+    return [super conformsToProtocol:aProtocol];
+}
+
+- (AMDMacGPUMTLDevice *)device {
+    return _device;
+}
+
+- (NSUInteger)maxTotalThreadsPerThreadgroup {
+    return (NSUInteger)_psoInfo.max_total_threads_per_threadgroup;
+}
+
+- (NSUInteger)threadExecutionWidth {
+    return (NSUInteger)_psoInfo.thread_execution_width;
+}
+
+- (NSUInteger)staticThreadgroupMemoryLength {
+    return (NSUInteger)_psoInfo.static_threadgroup_memory_length;
+}
+
+- (uint32_t)pipelineFlags {
+    return _psoInfo.pipeline_flags;
+}
+
+- (uint32_t)spirvWordCount {
+    return _psoInfo.spirv_word_count;
+}
+
+@end
+
+// ============================================================================
+// AMDMacGPUMTLComputeCommandEncoder
+// ============================================================================
+
+@implementation AMDMacGPUMTLComputeCommandEncoder
+
+- (nullable instancetype)initWithCommandBuffer:(AMDMacGPUMTLCommandBuffer *)cmdBuffer
+                                runtimeEncoder:(amdmacgpu_mtl_compute_encoder_t)runtimeEnc {
+    self = [super init];
+    if (!self) {
+        amdmacgpu_mtl_compute_encoder_destroy(runtimeEnc);
+        return nil;
+    }
+    _cmdBuffer = cmdBuffer;
+    _runtimeEnc = runtimeEnc;
+    _ended = NO;
+    return self;
+}
+
+- (void)dealloc {
+    if (_runtimeEnc) {
+        if (!_ended) {
+            (void)amdmacgpu_mtl_compute_encoder_end(_runtimeEnc);
+            _ended = YES;
+        }
+        amdmacgpu_mtl_compute_encoder_destroy(_runtimeEnc);
+        _runtimeEnc = NULL;
+    }
+}
+
+- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
+    if (aProtocol == @protocol(MTLComputeCommandEncoder) ||
+        aProtocol == @protocol(MTLCommandEncoder)) {
+        return YES;
+    }
+    return [super conformsToProtocol:aProtocol];
+}
+
+- (AMDMacGPUMTLDevice *)device {
+    return _cmdBuffer.device;
+}
+
+- (void)setComputePipelineState:(AMDMacGPUMTLComputePipelineState *)state {
+    if (_ended || !state || !state->_runtimePso) return;
+    (void)amdmacgpu_mtl_compute_encoder_set_pipeline(_runtimeEnc, state->_runtimePso);
+}
+
+- (void)setBuffer:(nullable AMDMacGPUMTLBuffer *)buffer
+           offset:(NSUInteger)offset
+          atIndex:(NSUInteger)index {
+    if (_ended) return;
+    amdmacgpu_mtl_buffer_t raw = buffer ? buffer->_runtimeBuf : NULL;
+    (void)amdmacgpu_mtl_compute_encoder_set_buffer(_runtimeEnc, raw, (uint64_t)offset, (uint32_t)index);
+}
+
+- (void)setBytes:(const void *)bytes
+          length:(NSUInteger)length
+         atIndex:(NSUInteger)index {
+    if (_ended || !bytes || length == 0) return;
+    (void)amdmacgpu_mtl_compute_encoder_set_bytes(_runtimeEnc, bytes, (uint64_t)length, (uint32_t)index);
+}
+
+- (void)setThreadgroupMemoryLength:(NSUInteger)length
+                           atIndex:(NSUInteger)index {
+    if (_ended) return;
+    (void)amdmacgpu_mtl_compute_encoder_set_threadgroup_memory(_runtimeEnc, (uint64_t)length, (uint32_t)index);
+}
+
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+       threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_ended) return;
+    (void)amdmacgpu_mtl_compute_encoder_dispatch_threadgroups(
+        _runtimeEnc,
+        (uint32_t)threadgroupsPerGrid.width,
+        (uint32_t)threadgroupsPerGrid.height,
+        (uint32_t)threadgroupsPerGrid.depth,
+        (uint32_t)threadsPerThreadgroup.width,
+        (uint32_t)threadsPerThreadgroup.height,
+        (uint32_t)threadsPerThreadgroup.depth);
+}
+
+- (void)dispatchThreads:(MTLSize)threadsPerGrid
+  threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_ended) return;
+    (void)amdmacgpu_mtl_compute_encoder_dispatch_threads(
+        _runtimeEnc,
+        (uint32_t)threadsPerGrid.width,
+        (uint32_t)threadsPerGrid.height,
+        (uint32_t)threadsPerGrid.depth,
+        (uint32_t)threadsPerThreadgroup.width,
+        (uint32_t)threadsPerThreadgroup.height,
+        (uint32_t)threadsPerThreadgroup.depth);
+}
+
+- (void)endEncoding {
+    if (_ended || !_runtimeEnc) return;
+    (void)amdmacgpu_mtl_compute_encoder_end(_runtimeEnc);
+    _ended = YES;
 }
 
 @end

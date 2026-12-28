@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod drm_shim;
 pub mod metal_runtime;
+pub mod vk_dispatch;
 
 pub const IP_DISCOVERY_SIGNATURE: u32 = 0x2821_1407;
 pub const PM4_NOP_PACKET: u32 = 0xFFFF_1000;
@@ -444,7 +445,7 @@ mod iokit {
                 let matching = IOServiceMatching(name.as_ptr());
                 let service = IOServiceGetMatchingService(0, matching);
                 if service == 0 {
-                    return Err(-536_870_212); // kIOReturnNotFound
+                    return Err(-536_870_212);
                 }
 
                 let mut conn: IoConnect = 0;

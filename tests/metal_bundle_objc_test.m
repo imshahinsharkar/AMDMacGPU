@@ -15,6 +15,7 @@
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         assert(sizeof(struct amdmacgpu_mtl_device_info) == 48);
+        assert(sizeof(struct amdmacgpu_mtl_compute_pipeline_info) == 24);
 
         if (argc < 2) {
             fprintf(stderr, "Usage: %s <path/to/AMDMacGPUMetal.bundle>\n", argv[0]);
@@ -40,11 +41,9 @@ int main(int argc, const char *argv[]) {
         assert([NSStringFromClass(principal) isEqualToString:@"AMDMacGPUMTLDevice"]);
 
         // 1. Instantiate device via principalClass factory
-        id devObj = [(id)principal performSelector:@selector(createDefaultDevice)];
-        assert(devObj != nil);
-        assert([devObj conformsToProtocol:@protocol(MTLDevice)]);
-
-        AMDMacGPUMTLDevice *dev = (AMDMacGPUMTLDevice *)devObj;
+        AMDMacGPUMTLDevice *dev = [(Class)principal createDefaultDevice];
+        assert(dev != nil);
+        assert([dev conformsToProtocol:@protocol(MTLDevice)]);
         assert([dev.name containsString:@"AMDMacGPU"]);
         assert([dev.name containsString:@"0x747e"]);
         assert(dev.registryID == 0x100200000000747EULL);
@@ -55,18 +54,54 @@ int main(int argc, const char *argv[]) {
         assert(dev.isHeadless == NO);
 
         // 2. Buffer allocation, initial bytes copy, CPU readback & GPU address
-        const uint32_t sample[4] = { 0xCAFEBABEu, 0x12345678u, 0xA5A55A5Au, 0x00FF00FFu };
-        AMDMacGPUMTLBuffer *buf = [dev newBufferWithBytes:sample
-                                                   length:sizeof(sample)
-                                                  options:MTLResourceStorageModeShared];
-        assert(buf != nil);
-        assert([buf conformsToProtocol:@protocol(MTLBuffer)]);
-        assert(buf.length == sizeof(sample));
-        assert(buf.gpuAddress != 0);
-        assert(buf.contents != NULL);
-        assert(memcmp(buf.contents, sample, sizeof(sample)) == 0);
+        const float inputA[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        const float inputB[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+        AMDMacGPUMTLBuffer *bufA = [dev newBufferWithBytes:inputA
+                                                    length:sizeof(inputA)
+                                                   options:MTLResourceStorageModeShared];
+        AMDMacGPUMTLBuffer *bufB = [dev newBufferWithBytes:inputB
+                                                    length:sizeof(inputB)
+                                                   options:MTLResourceStorageModeShared];
+        AMDMacGPUMTLBuffer *bufOut = [dev newBufferWithLength:sizeof(inputA)
+                                                      options:MTLResourceStorageModeShared];
+        assert(bufA != nil && bufB != nil && bufOut != nil);
+        assert([bufA conformsToProtocol:@protocol(MTLBuffer)]);
+        assert(bufA.length == sizeof(inputA));
+        assert(bufA.gpuAddress != 0 && bufOut.gpuAddress != 0);
+        assert(bufA.contents != NULL && memcmp(bufA.contents, inputA, sizeof(inputA)) == 0);
 
-        // 3. Command queue + command buffer commit & waitUntilCompleted
+        // 3. Library -> Function -> ComputePipelineState
+        const uint8_t validHeader[16] = { 'M', 'T', 'L', 'B', 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        dispatch_data_t goodData = dispatch_data_create(
+            validHeader, sizeof(validHeader), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError *libErr = nil;
+        AMDMacGPUMTLLibrary *lib = [dev newLibraryWithData:goodData error:&libErr];
+        assert(lib != nil && libErr == nil);
+        assert([lib conformsToProtocol:@protocol(MTLLibrary)]);
+
+        AMDMacGPUMTLFunction *fn = [lib newFunctionWithName:@"vector_add_f32"];
+        assert(fn != nil);
+        assert([fn conformsToProtocol:@protocol(MTLFunction)]);
+        assert([fn.name isEqualToString:@"vector_add_f32"]);
+        assert(fn.functionType == MTLFunctionTypeKernel);
+
+        NSError *psoErr = nil;
+        AMDMacGPUMTLComputePipelineState *pso =
+            [dev newComputePipelineStateWithFunction:fn error:&psoErr];
+        assert(pso != nil && psoErr == nil);
+        assert([pso conformsToProtocol:@protocol(MTLComputePipelineState)]);
+        assert(pso.maxTotalThreadsPerThreadgroup == 1024);
+        assert(pso.threadExecutionWidth == 32);
+
+        // Invalid library bytes must still be rejected cleanly
+        const uint8_t badBytes[8] = { 'B', 'A', 'D', '!', 0, 0, 0, 0 };
+        dispatch_data_t badData = dispatch_data_create(
+            badBytes, sizeof(badBytes), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError *badErr = nil;
+        AMDMacGPUMTLLibrary *badLib = [dev newLibraryWithData:badData error:&badErr];
+        assert(badLib == nil && badErr != nil);
+
+        // 4. CommandQueue -> CommandBuffer -> ComputeCommandEncoder -> Commit & Wait
         AMDMacGPUMTLCommandQueue *queue = [dev newCommandQueue];
         assert(queue != nil);
         assert([queue conformsToProtocol:@protocol(MTLCommandQueue)]);
@@ -76,35 +111,39 @@ int main(int argc, const char *argv[]) {
         assert([cmd conformsToProtocol:@protocol(MTLCommandBuffer)]);
         assert(cmd.status == MTLCommandBufferStatusNotEnqueued);
 
+        AMDMacGPUMTLComputeCommandEncoder *enc = [cmd computeCommandEncoder];
+        assert(enc != nil);
+        assert([enc conformsToProtocol:@protocol(MTLComputeCommandEncoder)]);
+        assert([enc conformsToProtocol:@protocol(MTLCommandEncoder)]);
+
+        struct { uint32_t count; float scale; } params = { 4u, 2.0f };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bufA offset:0 atIndex:0];
+        [enc setBuffer:bufB offset:0 atIndex:1];
+        [enc setBuffer:bufOut offset:0 atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        [enc setThreadgroupMemoryLength:256 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc dispatchThreads:MTLSizeMake(64, 1, 1)
+       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+
         [cmd enqueue];
         assert(cmd.status == MTLCommandBufferStatusEnqueued);
 
         [cmd commit];
         assert(cmd.status == MTLCommandBufferStatusCommitted);
         assert(cmd.submittedFenceSeq >= 1);
+        assert(cmd.dispatchCount == 2);
+        assert((cmd.executionBackendFlags & AMDMACGPU_MTL_CMD_FLAG_PM4_SUBMITTED) != 0);
 
         [cmd waitUntilCompleted];
         assert(cmd.status == MTLCommandBufferStatusCompleted);
         assert(cmd.error == nil);
 
-        // 4. Library container validation (synthetic MTLB header vs invalid data)
-        const uint8_t validHeader[16] = { 'M', 'T', 'L', 'B', 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-        dispatch_data_t goodData = dispatch_data_create(
-            validHeader, sizeof(validHeader), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *libErr = nil;
-        AMDMacGPUMTLLibrary *lib = [dev newLibraryWithData:goodData error:&libErr];
-        assert(lib != nil && libErr == nil);
-        assert([lib conformsToProtocol:@protocol(MTLLibrary)]);
-
-        const uint8_t badBytes[8] = { 'B', 'A', 'D', '!', 0, 0, 0, 0 };
-        dispatch_data_t badData = dispatch_data_create(
-            badBytes, sizeof(badBytes), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *badErr = nil;
-        AMDMacGPUMTLLibrary *badLib = [dev newLibraryWithData:badData error:&badErr];
-        assert(badLib == nil && badErr != nil);
-
-        printf("metal_bundle_objc_test: loaded %s (%s) — all assertions passed.\n",
-               argv[1], dev.name.UTF8String);
+        printf("metal_bundle_objc_test: loaded %s (%s, dispatches=%u) — all assertions passed.\n",
+               argv[1], dev.name.UTF8String, cmd.dispatchCount);
         return 0;
     }
 }

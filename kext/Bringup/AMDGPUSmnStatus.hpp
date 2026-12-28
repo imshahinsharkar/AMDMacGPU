@@ -20,10 +20,10 @@ static constexpr uint32_t kFamilyNavi3    = kAmddgpuFamilyNavi3;
 static constexpr uint32_t kFamilyNavi4    = kAmddgpuFamilyNavi4;
 
 // NBIO indirect PCI index/data dword offsets (relative to NBIF/NBIO base)
-static constexpr uint32_t kNbioPcieIndex2Std  = 0x00000038u;
-static constexpr uint32_t kNbioPcieData2Std   = 0x0000003Cu;
-static constexpr uint32_t kNbioPcieIndex2V711 = 0x000000E0u;
-static constexpr uint32_t kNbioPcieData2V711  = 0x000000E4u;
+static constexpr uint32_t kNbioPcieIndex2Std  = 0x0000000Cu;
+static constexpr uint32_t kNbioPcieData2Std   = 0x0000000Du;
+static constexpr uint32_t kNbioPcieIndex2V711 = 0x0000000Eu;
+static constexpr uint32_t kNbioPcieData2V711  = 0x0000000Fu;
 
 // SMN addresses for MP1 / SMU firmware telemetry
 static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03010A28u;

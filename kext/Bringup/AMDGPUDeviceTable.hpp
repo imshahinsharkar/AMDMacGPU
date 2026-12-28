@@ -7,8 +7,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static constexpr uint32_t IP_DISCOVERY_SIGNATURE = 0x49504456u; // "IPDV"
-static constexpr uint32_t kAmddgpuMaxIpBlocks    = 64u;
+static constexpr uint32_t IP_DISCOVERY_SIGNATURE       = 0x49504456u; // "IPDV"
+static constexpr uint32_t kIpDiscoverySignature        = IP_DISCOVERY_SIGNATURE;
+static constexpr uint32_t kIpDiscoveryTableSignature   = 0x42494454u; // "TDIB"
+static constexpr uint32_t kAmddgpuMaxIpBlocks          = 64u;
+static constexpr uint32_t kMaxStoredIpBlocks           = kAmddgpuMaxIpBlocks;
+static constexpr uint32_t kMaxIpBaseAddresses          = 6u;
 
 enum AMDGpuFamily : uint32_t {
     kAmddgpuFamilyUnknown = 0u,
@@ -35,6 +39,7 @@ static constexpr AMDGpuDeviceEntry kAmddgpuDeviceTable[] = {
     { 0x1002u, 0x747Eu, kAmddgpuFamilyNavi3, 0u, 11u, 0u, "Radeon RX 7800 XT / 7700 XT (Navi 32)" },
 };
 
+// ABI-locked 72-byte status struct shared between AMDGPUBringupUserClient and userspace
 struct AMDGpuInfoOut {
     uint32_t vendorId;
     uint32_t deviceId;
@@ -43,18 +48,32 @@ struct AMDGpuInfoOut {
     uint32_t activeStage;
     uint32_t family;
     uint32_t vramSizeMb;
+    uint32_t ipDiscoveryMagic;
     uint64_t bar0Phys;
     uint64_t bar0Size;
-    uint64_t bar2Phys;
-    uint64_t bar2Size;
     uint64_t bar5Phys;
     uint64_t bar5Size;
-    uint32_t ipDiscoveryMagic;
     uint32_t reserved;
+    uint32_t pad;
 };
 
 static_assert(sizeof(AMDGpuInfoOut) == 72, "AMDGpuInfoOut ABI size mismatch");
 static_assert(alignof(AMDGpuInfoOut) == 8, "AMDGpuInfoOut ABI alignment mismatch");
+
+struct AMDGpuIpBlockOut {
+    uint16_t dieId;
+    uint16_t hwId;
+    uint8_t  instanceNumber;
+    uint8_t  major;
+    uint8_t  minor;
+    uint8_t  revision;
+    uint8_t  harvest;
+    uint8_t  subRevision;
+    uint8_t  variant;
+    uint8_t  numBaseAddress;
+    uint16_t reserved;
+    uint64_t baseAddresses[kMaxIpBaseAddresses];
+};
 
 static inline const AMDGpuDeviceEntry *amdgpuFindDeviceEntry(uint16_t vendorId, uint16_t deviceId) {
     const size_t count = sizeof(kAmddgpuDeviceTable) / sizeof(kAmddgpuDeviceTable[0]);

@@ -3,6 +3,7 @@
 
 #include "AMDMacGPUFB.hpp"
 #include <IOKit/IOLib.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
@@ -15,6 +16,9 @@ bool AMDMacGPUFB::init(OSDictionary *dict) {
     if (!super::init(dict)) return false;
     bzero(&fDmuInfo, sizeof(fDmuInfo));
     bzero(&fDcnState, sizeof(fDcnState));
+    bzero(fEdidRaw, sizeof(fEdidRaw));
+    bzero(&fEdidSummary, sizeof(fEdidSummary));
+    bzero(&fModeTable, sizeof(fModeTable));
     return true;
 }
 
@@ -32,11 +36,78 @@ uint64_t AMDMacGPUFB::readProviderUint(IOService *provider, const char *key) {
     return num ? num->unsigned64BitValue() : 0ULL;
 }
 
+bool AMDMacGPUFB::ensureBar5Mapped(bool needWrite) {
+    if (fBar5Map && fMmioBase && (!needWrite || fBar5Writable)) {
+        return true;
+    }
+    if (fBar5Phys == 0ULL || fBar5Size < 0x10000ULL) {
+        return false;
+    }
+
+    if (fBar5Map) {
+        fBar5Map->release();
+        fBar5Map  = nullptr;
+        fMmioBase = nullptr;
+    }
+    if (fBar5Desc) {
+        fBar5Desc->release();
+        fBar5Desc = nullptr;
+    }
+
+    const IODirection dir = needWrite ? kIODirectionInOut : kIODirectionIn;
+    fBar5Desc = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(fBar5Phys),
+        static_cast<IOByteCount>(fBar5Size),
+        dir);
+    if (!fBar5Desc) return false;
+
+    fBar5Map = fBar5Desc->map();
+    if (!fBar5Map) {
+        fBar5Desc->release();
+        fBar5Desc = nullptr;
+        return false;
+    }
+
+    fMmioBase     = reinterpret_cast<volatile uint32_t *>(fBar5Map->getVirtualAddress());
+    fBar5Writable = needWrite;
+    return fMmioBase != nullptr;
+}
+
 uint32_t AMDMacGPUFB::readMmio32(uint32_t dwordReg) const {
     if (!fMmioBase || !fBar5Map) return 0xFFFFFFFFu;
     const uint64_t byteOff = static_cast<uint64_t>(dwordReg) * 4ULL;
     if (byteOff + 4ULL > fBar5Map->getLength()) return 0xFFFFFFFFu;
     return fMmioBase[dwordReg];
+}
+
+void AMDMacGPUFB::writeMmio32(uint32_t dwordReg, uint32_t value) const {
+    if (!fMmioBase || !fBar5Map || !fBar5Writable) return;
+    const uint64_t byteOff = static_cast<uint64_t>(dwordReg) * 4ULL;
+    if (byteOff + 4ULL > fBar5Map->getLength()) return;
+    fMmioBase[dwordReg] = value;
+}
+
+uint32_t AMDMacGPUFB::sAuxRead32(void *ctx, uint32_t dwordReg) {
+    auto *self = static_cast<AMDMacGPUFB *>(ctx);
+    return self ? self->readMmio32(dwordReg) : 0xFFFFFFFFu;
+}
+
+void AMDMacGPUFB::sAuxWrite32(void *ctx, uint32_t dwordReg, uint32_t value) {
+    auto *self = static_cast<AMDMacGPUFB *>(ctx);
+    if (self) self->writeMmio32(dwordReg, value);
+}
+
+void AMDMacGPUFB::sAuxDelayUs(void *, uint32_t microseconds) {
+    IODelay(microseconds);
+}
+
+const AMDGpuDisplayMode *AMDMacGPUFB::findMode(IODisplayModeID displayMode) const {
+    for (uint32_t i = 0; i < fModeTable.count; ++i) {
+        if (static_cast<IODisplayModeID>(fModeTable.modes[i].modeId) == displayMode) {
+            return &fModeTable.modes[i];
+        }
+    }
+    return nullptr;
 }
 
 void AMDMacGPUFB::probeDcnReadOnly() {
@@ -57,31 +128,12 @@ void AMDMacGPUFB::probeDcnReadOnly() {
         return;
     }
 
-    if (fBar5Phys == 0ULL || fBar5Size < 0x10000ULL) {
-        setProperty("DCNProbeStatus", "invalid BAR5 geometry from provider");
-        return;
-    }
-
-    fBar5Desc = IOMemoryDescriptor::withPhysicalAddress(
-        static_cast<IOPhysicalAddress>(fBar5Phys),
-        static_cast<IOByteCount>(fBar5Size),
-        kIODirectionIn);
-    if (!fBar5Desc) {
-        setProperty("DCNProbeStatus", "failed to create BAR5 IOMemoryDescriptor");
-        return;
-    }
-
-    fBar5Map = fBar5Desc->map();
-    if (!fBar5Map) {
-        fBar5Desc->release();
-        fBar5Desc = nullptr;
+    if (!ensureBar5Mapped(false)) {
         setProperty("DCNProbeStatus", "failed to map BAR5 MMIO read-only");
         return;
     }
 
-    fMmioBase = reinterpret_cast<volatile uint32_t *>(fBar5Map->getVirtualAddress());
-    const uint32_t base = fDmuInfo.baseDword;
-
+    const uint32_t base      = fDmuInfo.baseDword;
     const uint32_t otgCtrl   = readMmio32(base + profile->otg0Control);
     const uint32_t otgHTotal = readMmio32(base + profile->otg0HTotal);
     const uint32_t otgHBlank = readMmio32(base + profile->otg0HBlankStartEnd);
@@ -101,14 +153,116 @@ void AMDMacGPUFB::probeDcnReadOnly() {
     setProperty("DCNProbeStatus", fDcnState.timingValid ? "probed-valid" : "probed-raw");
 }
 
+bool AMDMacGPUFB::tryLoadInjectedEdid() {
+    static const char *kEdidKeys[] = { "AAPL,EDID", "EDID", "DisplayEDID" };
+    IORegistryEntry *candidates[2] = {
+        fBringupProvider,
+        fBringupProvider ? fBringupProvider->getParentEntry(gIOServicePlane) : nullptr,
+    };
+
+    for (size_t c = 0; c < 2u; ++c) {
+        if (!candidates[c]) continue;
+        for (size_t k = 0; k < sizeof(kEdidKeys) / sizeof(kEdidKeys[0]); ++k) {
+            OSData *blob = OSDynamicCast(OSData, candidates[c]->getProperty(kEdidKeys[k]));
+            if (!blob || blob->getLength() < 128u) continue;
+
+            const size_t copyLen = (blob->getLength() >= 256u) ? 256u : 128u;
+            const auto *bytes = static_cast<const uint8_t *>(blob->getBytesNoCopy());
+            AMDGpuEdidSummary parsed {};
+            if (bytes && amdgpuParseEdidBlock0(bytes, copyLen, &parsed)) {
+                memcpy(fEdidRaw, bytes, copyLen);
+                fEdidLen     = (copyLen == 256u && amdgpuValidateEdidChecksum(fEdidRaw + 128u)) ? 256u : 128u;
+                fEdidSummary = parsed;
+                fEdidValid   = true;
+                setProperty("FBEdidSource", "ioreg-injected");
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void AMDMacGPUFB::probeEdid() {
+    // Priority 1: Passive zero-MMIO-write EDID from provider or OpenCore DeviceProperties
+    if (tryLoadInjectedEdid()) {
+        return;
+    }
+
+    // Priority 2: Opt-in hardware DCN DP I2C-over-AUX EDID probe
+    uint32_t edidProbe = 0u;
+    if (!PE_parse_boot_argn("amdgpu_fb_edid_probe", &edidProbe, sizeof(edidProbe)) || edidProbe == 0u) {
+        setProperty("FBEdidSource", "none (pass amdgpu_fb_edid_probe=1 or inject AAPL,EDID)");
+        return;
+    }
+
+    if (!fDmuInfo.valid) {
+        setProperty("FBEdidSource", "aux-skipped (IP_DMU_0_0 missing; boot with amdgpu_stage>=2)");
+        return;
+    }
+
+    const AMDGpuDcnRegProfile *profile = amdgpuSelectDcnProfile(fDmuInfo.major, fDmuInfo.minor);
+    if (!profile) {
+        setProperty("FBEdidSource", "aux-skipped (unsupported DMU generation)");
+        return;
+    }
+
+    if (!ensureBar5Mapped(true)) {
+        setProperty("FBEdidSource", "aux-error (failed to map BAR5 MMIO)");
+        return;
+    }
+
+    // Resolve DMU segment 2 base (optional boot-arg override or provider property; default 0)
+    uint32_t auxSegBase = static_cast<uint32_t>(readProviderUint(fBringupProvider, "IP_DMU_0_0_SEG2"));
+    uint32_t auxBaseArg = 0u;
+    if (PE_parse_boot_argn("amdgpu_fb_aux_base", &auxBaseArg, sizeof(auxBaseArg))) {
+        auxSegBase = auxBaseArg;
+    }
+
+    // Scan AUX0..AUX(N-1) or probe a single pinned AUX index via amdgpu_fb_aux_idx=N
+    uint32_t startIdx = 0u;
+    uint32_t endIdx   = profile->auxCount;
+    uint32_t pinnedIdx = 0u;
+    if (PE_parse_boot_argn("amdgpu_fb_aux_idx", &pinnedIdx, sizeof(pinnedIdx)) &&
+        pinnedIdx < profile->auxCount) {
+        startIdx = pinnedIdx;
+        endIdx   = pinnedIdx + 1u;
+    }
+
+    AMDGpuAuxMmioOps ops { this, sAuxRead32, sAuxWrite32, sAuxDelayUs };
+    AMDGpuAuxStatus lastStatus = kAuxErrDeadMmio;
+
+    for (uint32_t idx = startIdx; idx < endIdx; ++idx) {
+        const uint32_t auxRegBase =
+            auxSegBase + profile->aux0ControlOffset + idx * profile->auxStrideDwords;
+        AMDGpuDcnAuxChannel aux(ops, auxRegBase);
+
+        size_t readLen = 0u;
+        lastStatus = aux.readFullEdid(fEdidRaw, sizeof(fEdidRaw), &readLen);
+        if (lastStatus == kAuxOk && readLen >= 128u &&
+            amdgpuParseEdidBlock0(fEdidRaw, readLen, &fEdidSummary)) {
+            fEdidLen        = readLen;
+            fEdidValid      = true;
+            fAuxChannelUsed = static_cast<int32_t>(idx);
+            setProperty("FBEdidSource", "dcn-aux");
+            setProperty("FBAuxChannelUsed", static_cast<uint64_t>(idx), 32);
+            setProperty("FBAuxStatus", static_cast<uint64_t>(0), 32);
+            return;
+        }
+    }
+
+    setProperty("FBEdidSource", "dcn-aux-not-found");
+    setProperty("FBAuxStatus", static_cast<uint64_t>(static_cast<int64_t>(lastStatus)), 32);
+}
+
 void AMDMacGPUFB::publishFbTelemetry() {
     setProperty("FBProviderDeviceID", static_cast<uint64_t>(fDeviceId), 32);
-    setProperty("FBWidth", static_cast<uint64_t>(fWidth), 32);
-    setProperty("FBHeight", static_cast<uint64_t>(fHeight), 32);
-    setProperty("FBRowBytes", static_cast<uint64_t>(fRowBytes), 32);
+    setProperty("FBWidth", static_cast<uint64_t>(fGopWidth), 32);
+    setProperty("FBHeight", static_cast<uint64_t>(fGopHeight), 32);
+    setProperty("FBRowBytes", static_cast<uint64_t>(fGopRowBytes), 32);
     setProperty("FBDepthBits", static_cast<uint64_t>(fDepthBits), 32);
     setProperty("FBPhysBase", fFbPhysBase, 64);
     setProperty("FBByteSize", fFbByteSize, 64);
+    setProperty("FBModeCount", static_cast<uint64_t>(fModeTable.count), 32);
 
     if (fDmuInfo.valid) {
         char dmuBuf[48];
@@ -128,6 +282,35 @@ void AMDMacGPUFB::publishFbTelemetry() {
         setProperty("DCN_OTG0_RawControl", static_cast<uint64_t>(fDcnState.rawOtgControl), 32);
         setProperty("DCN_HUBP0_RawSurfConfig", static_cast<uint64_t>(fDcnState.rawSurfConfig), 32);
     }
+
+    setProperty("FBEdidValid", fEdidValid);
+    if (fEdidValid) {
+        setProperty("FBEdidBytes", static_cast<uint64_t>(fEdidLen), 32);
+        setProperty("FBEdidManufacturer", fEdidSummary.manufacturer);
+        setProperty("FBEdidProductCode", static_cast<uint64_t>(fEdidSummary.productCode), 32);
+
+        char prefBuf[48];
+        snprintf(prefBuf, sizeof(prefBuf), "%ux%u@%uHz",
+                 fEdidSummary.prefWidth, fEdidSummary.prefHeight, fEdidSummary.prefRefreshHz);
+        setProperty("FBEdidPreferredMode", prefBuf);
+
+        if (OSData *edidData = OSData::withBytes(fEdidRaw, static_cast<unsigned int>(fEdidLen))) {
+            setProperty("EDID", edidData);
+            edidData->release();
+        }
+    }
+
+    for (uint32_t i = 0; i < fModeTable.count; ++i) {
+        const AMDGpuDisplayMode &m = fModeTable.modes[i];
+        char keyBuf[24];
+        char valBuf[64];
+        snprintf(keyBuf, sizeof(keyBuf), "FBMode_%u", m.modeId);
+        snprintf(valBuf, sizeof(valBuf), "%ux%u@%uHz%s%s",
+                 m.width, m.height, m.refreshHz,
+                 m.isSafeGopMode ? " [gop]" : "",
+                 m.isPreferred ? " [pref]" : "");
+        setProperty(keyBuf, valBuf);
+    }
 }
 
 IOReturn AMDMacGPUFB::enableController() {
@@ -136,7 +319,12 @@ IOReturn AMDMacGPUFB::enableController() {
         return kIOReturnNoDevice;
     }
 
-    // 1. Read hardware geometry published by AMDGPUBringup (no link-time symbol coupling)
+    uint32_t softSet = 0u;
+    if (PE_parse_boot_argn("amdgpu_fb_allow_soft_modeset", &softSet, sizeof(softSet)) && softSet != 0u) {
+        fAllowSoftSet = true;
+    }
+
+    // 1. Read hardware geometry published by AMDGPUBringup (zero cross-kext symbol coupling)
     fDeviceId   = static_cast<uint32_t>(readProviderUint(fBringupProvider, "PCIDeviceID"));
     fVramSizeMB = static_cast<uint32_t>(readProviderUint(fBringupProvider, "VRAMSizeMB"));
     fBar0Phys   = readProviderUint(fBringupProvider, "BAR0Phys");
@@ -152,25 +340,24 @@ IOReturn AMDMacGPUFB::enableController() {
     PE_Video bootVideo {};
     if (getPlatform() && getPlatform()->getConsoleInfo(&bootVideo) == kIOReturnSuccess &&
         bootVideo.v_baseAddr != 0 && bootVideo.v_width > 0 && bootVideo.v_height > 0) {
-        fFbPhysBase = static_cast<uint64_t>(bootVideo.v_baseAddr);
-        fWidth      = static_cast<uint32_t>(bootVideo.v_width);
-        fHeight     = static_cast<uint32_t>(bootVideo.v_height);
-        fRowBytes   = static_cast<uint32_t>(bootVideo.v_rowBytes);
-        fDepthBits  = (bootVideo.v_depth > 0) ? static_cast<uint32_t>(bootVideo.v_depth) : 32u;
-        fFbByteSize = static_cast<uint64_t>(fRowBytes) * static_cast<uint64_t>(fHeight);
+        fFbPhysBase  = static_cast<uint64_t>(bootVideo.v_baseAddr);
+        fGopWidth    = static_cast<uint32_t>(bootVideo.v_width);
+        fGopHeight   = static_cast<uint32_t>(bootVideo.v_height);
+        fGopRowBytes = static_cast<uint32_t>(bootVideo.v_rowBytes);
+        fDepthBits   = (bootVideo.v_depth > 0) ? static_cast<uint32_t>(bootVideo.v_depth) : 32u;
+        fFbByteSize  = static_cast<uint64_t>(fGopRowBytes) * static_cast<uint64_t>(fGopHeight);
     } else if (fBar0Phys != 0ULL && fBar0Size >= 16ULL * 1024ULL * 1024ULL) {
-        fFbPhysBase = fBar0Phys;
-        fWidth      = 1024u;
-        fHeight     = 768u;
-        fRowBytes   = fWidth * 4u;
-        fDepthBits  = 32u;
-        fFbByteSize = static_cast<uint64_t>(fRowBytes) * static_cast<uint64_t>(fHeight);
+        fFbPhysBase  = fBar0Phys;
+        fGopWidth    = 1024u;
+        fGopHeight   = 768u;
+        fGopRowBytes = fGopWidth * 4u;
+        fDepthBits   = 32u;
+        fFbByteSize  = static_cast<uint64_t>(fGopRowBytes) * static_cast<uint64_t>(fGopHeight);
     } else {
         setProperty("FBInitError", "Neither UEFI GOP console nor BAR0 aperture is available");
         return kIOReturnNotReady;
     }
 
-    // Page-align framebuffer aperture size
     fFbByteSize = (fFbByteSize + 4095ULL) & ~4095ULL;
     fFbAperture = IODeviceMemory::withRange(
         static_cast<IOPhysicalAddress>(fFbPhysBase),
@@ -189,14 +376,26 @@ IOReturn AMDMacGPUFB::enableController() {
         fVramRange->retain();
     }
 
-    // 3. Opt-in read-only DCN OTG0/HUBP0 display probe
+    // 3. Opt-in read-only DCN OTG0/HUBP0 display probe + passive/AUX EDID acquisition
     probeDcnReadOnly();
+    probeEdid();
+
+    // 4. Build dynamic multi-mode table anchored by Mode ID 1 (active GOP)
+    amdgpuBuildModeTable(fGopWidth,
+                         fGopHeight,
+                         fGopRowBytes,
+                         fRefreshHz,
+                         fDcnState.timingValid ? &fDcnState : nullptr,
+                         fEdidValid ? fEdidRaw : nullptr,
+                         fEdidLen,
+                         &fModeTable);
+    fCurrentModeId = kAMDMacGPUDefaultModeID;
+
     publishFbTelemetry();
 
-    IOLog("AMDMacGPUFB: enabled dev=0x%04x %ux%u@%uHz pitch=%u fbPhys=0x%llx dcnValid=%u\n",
-          fDeviceId, fWidth, fHeight, fRefreshHz, fRowBytes,
-          static_cast<unsigned long long>(fFbPhysBase),
-          fDcnState.timingValid ? 1u : 0u);
+    IOLog("AMDMacGPUFB: enabled dev=0x%04x gop=%ux%u@%uHz edid=%u(%zuB) modes=%u aux=%d\n",
+          fDeviceId, fGopWidth, fGopHeight, fRefreshHz,
+          fEdidValid ? 1u : 0u, fEdidLen, fModeTable.count, fAuxChannelUsed);
     return kIOReturnSuccess;
 }
 
@@ -215,81 +414,105 @@ IODeviceMemory *AMDMacGPUFB::getVRAMRange() {
 }
 
 const char *AMDMacGPUFB::getPixelFormats() {
-    // Double-NUL terminated list of supported pixel encodings
     return IO32BitDirectPixels "\0";
 }
 
 IOItemCount AMDMacGPUFB::getDisplayModeCount() {
-    return 1;
+    return (fModeTable.count > 0u) ? static_cast<IOItemCount>(fModeTable.count) : 1;
 }
 
 IOReturn AMDMacGPUFB::getDisplayModes(IODisplayModeID *allDisplayModes) {
     if (!allDisplayModes) return kIOReturnBadArgument;
-    allDisplayModes[0] = kAMDMacGPUDefaultModeID;
+    if (fModeTable.count == 0u) {
+        allDisplayModes[0] = kAMDMacGPUDefaultModeID;
+        return kIOReturnSuccess;
+    }
+    for (uint32_t i = 0; i < fModeTable.count; ++i) {
+        allDisplayModes[i] = static_cast<IODisplayModeID>(fModeTable.modes[i].modeId);
+    }
     return kIOReturnSuccess;
 }
 
 IOReturn AMDMacGPUFB::getInformationForDisplayMode(IODisplayModeID displayMode,
                                                    IODisplayModeInformation *info) {
-    if (!info || displayMode != kAMDMacGPUDefaultModeID) {
+    const AMDGpuDisplayMode *m = findMode(displayMode);
+    if (!info || !m) {
         return kIOReturnBadArgument;
     }
     bzero(info, sizeof(*info));
-    info->nominalWidth  = fWidth;
-    info->nominalHeight = fHeight;
-    info->refreshRate   = static_cast<IOFixed1616>(fRefreshHz << 16);
+    info->nominalWidth  = m->width;
+    info->nominalHeight = m->height;
+    info->refreshRate   = static_cast<IOFixed1616>(m->refreshHz << 16);
     info->maxDepthIndex = 0;
-    info->flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    info->flags         = kDisplayModeValidFlag;
+    if (m->isSafeGopMode) {
+        info->flags |= kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    }
     return kIOReturnSuccess;
 }
 
 UInt64 AMDMacGPUFB::getPixelFormatsForDisplayMode(IODisplayModeID displayMode, IOIndex depth) {
     (void)displayMode;
     (void)depth;
-    return 0ULL; // Obsolete per Apple IOFramebuffer contract
+    return 0ULL;
 }
 
 IOReturn AMDMacGPUFB::getPixelInformation(IODisplayModeID displayMode,
                                           IOIndex depth,
                                           IOPixelAperture aperture,
                                           IOPixelInformation *pixelInfo) {
-    if (!pixelInfo || displayMode != kAMDMacGPUDefaultModeID ||
-        depth != 0 || aperture != kIOFBSystemAperture) {
+    const AMDGpuDisplayMode *m = findMode(displayMode);
+    if (!pixelInfo || !m || depth != 0 || aperture != kIOFBSystemAperture) {
         return kIOReturnBadArgument;
     }
 
     bzero(pixelInfo, sizeof(*pixelInfo));
-    pixelInfo->bytesPerRow      = fRowBytes;
-    pixelInfo->bytesPerPlane    = 0;
-    pixelInfo->bitsPerPixel     = 32;
-    pixelInfo->pixelType        = kIORGBDirectPixels;
-    pixelInfo->componentCount   = 3;
-    pixelInfo->bitsPerComponent = 8;
+    pixelInfo->bytesPerRow       = m->isSafeGopMode ? fGopRowBytes : m->rowBytes;
+    pixelInfo->bytesPerPlane     = 0;
+    pixelInfo->bitsPerPixel      = 32;
+    pixelInfo->pixelType         = kIORGBDirectPixels;
+    pixelInfo->componentCount    = 3;
+    pixelInfo->bitsPerComponent  = 8;
     pixelInfo->componentMasks[0] = 0x00FF0000u; // Red
     pixelInfo->componentMasks[1] = 0x0000FF00u; // Green
     pixelInfo->componentMasks[2] = 0x000000FFu; // Blue
     strncpy(pixelInfo->pixelFormat, IO32BitDirectPixels, sizeof(pixelInfo->pixelFormat) - 1);
-    pixelInfo->flags        = 0;
-    pixelInfo->activeWidth  = fWidth;
-    pixelInfo->activeHeight = fHeight;
+    pixelInfo->flags             = 0;
+    pixelInfo->activeWidth       = m->width;
+    pixelInfo->activeHeight      = m->height;
     return kIOReturnSuccess;
 }
 
 IOReturn AMDMacGPUFB::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) {
-    if (displayMode) *displayMode = kAMDMacGPUDefaultModeID;
+    if (displayMode) *displayMode = fCurrentModeId;
     if (depth) *depth = 0;
     return kIOReturnSuccess;
 }
 
 IOReturn AMDMacGPUFB::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) {
-    return getCurrentDisplayMode(displayMode, depth);
+    if (displayMode) *displayMode = kAMDMacGPUDefaultModeID;
+    if (depth) *depth = 0;
+    return kIOReturnSuccess;
 }
 
 IOReturn AMDMacGPUFB::setDisplayMode(IODisplayModeID displayMode, IOIndex depth) {
-    if (displayMode != kAMDMacGPUDefaultModeID || depth != 0) {
+    const AMDGpuDisplayMode *m = findMode(displayMode);
+    if (!m || depth != 0) {
         return kIOReturnUnsupportedMode;
     }
-    return kIOReturnSuccess;
+
+    // Protect live hardware scanout until Milestone 4C implements DCN CRTC/DCCG reprogramming
+    if (m->isSafeGopMode) {
+        fCurrentModeId = displayMode;
+        return kIOReturnSuccess;
+    }
+
+    if (fAllowSoftSet && m->width <= fGopWidth && m->height <= fGopHeight) {
+        fCurrentModeId = displayMode;
+        return kIOReturnSuccess;
+    }
+
+    return kIOReturnUnsupportedMode;
 }
 
 IOReturn AMDMacGPUFB::setStartupDisplayMode(IODisplayModeID displayMode, IOIndex depth) {
@@ -298,31 +521,26 @@ IOReturn AMDMacGPUFB::setStartupDisplayMode(IODisplayModeID displayMode, IOIndex
 
 IOReturn AMDMacGPUFB::getTimingInfoForDisplayMode(IODisplayModeID displayMode,
                                                   IOTimingInformation *info) {
-    if (!info || displayMode != kAMDMacGPUDefaultModeID) {
+    const AMDGpuDisplayMode *m = findMode(displayMode);
+    if (!info || !m) {
         return kIOReturnBadArgument;
     }
     bzero(info, sizeof(*info));
     info->appleTimingID = kIOTimingIDInvalid;
 
-    if (fDcnState.timingValid &&
-        fDcnState.activeWidth == fWidth &&
-        fDcnState.activeHeight == fHeight) {
-        const uint32_t hBlank = fDcnState.hTotal - fDcnState.activeWidth;
-        const uint32_t vBlank = fDcnState.vTotal - fDcnState.activeHeight;
-        const uint64_t pClk   = static_cast<uint64_t>(fDcnState.hTotal) *
-                                static_cast<uint64_t>(fDcnState.vTotal) *
-                                static_cast<uint64_t>(fRefreshHz);
-
-        info->flags = kIODetailedTimingValid;
-        info->detailedInfo.v2.horizontalActive       = fDcnState.activeWidth;
-        info->detailedInfo.v2.horizontalBlanking     = hBlank;
-        info->detailedInfo.v2.verticalActive         = fDcnState.activeHeight;
-        info->detailedInfo.v2.verticalBlanking       = vBlank;
-        info->detailedInfo.v2.horizontalSyncPulseWidth = fDcnState.hSyncWidth;
-        info->detailedInfo.v2.verticalSyncPulseWidth   = fDcnState.vSyncWidth;
-        info->detailedInfo.v2.pixelClock             = pClk;
-        info->detailedInfo.v2.minPixelClock          = pClk;
-        info->detailedInfo.v2.maxPixelClock          = pClk;
+    if (m->hasDetailedTiming && m->pixelClockHz > 0ULL) {
+        info->flags                                    = kIODetailedTimingValid;
+        info->detailedInfo.v2.horizontalActive         = m->width;
+        info->detailedInfo.v2.horizontalBlanking       = m->hBlank;
+        info->detailedInfo.v2.horizontalSyncOffset     = m->hSyncOffset;
+        info->detailedInfo.v2.horizontalSyncPulseWidth = m->hSyncPulse;
+        info->detailedInfo.v2.verticalActive           = m->height;
+        info->detailedInfo.v2.verticalBlanking         = m->vBlank;
+        info->detailedInfo.v2.verticalSyncOffset       = m->vSyncOffset;
+        info->detailedInfo.v2.verticalSyncPulseWidth   = m->vSyncPulse;
+        info->detailedInfo.v2.pixelClock               = m->pixelClockHz;
+        info->detailedInfo.v2.minPixelClock            = m->pixelClockHz;
+        info->detailedInfo.v2.maxPixelClock            = m->pixelClockHz;
     }
 
     return kIOReturnSuccess;
@@ -335,10 +553,14 @@ IOItemCount AMDMacGPUFB::getConnectionCount() {
 IOReturn AMDMacGPUFB::connectFlags(IOIndex connectIndex,
                                    IODisplayModeID displayMode,
                                    IOOptionBits *flags) {
-    if (connectIndex != 0 || displayMode != kAMDMacGPUDefaultModeID || !flags) {
+    const AMDGpuDisplayMode *m = findMode(displayMode);
+    if (connectIndex != 0 || !m || !flags) {
         return kIOReturnBadArgument;
     }
-    *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    *flags = kDisplayModeValidFlag;
+    if (m->isSafeGopMode) {
+        *flags |= kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    }
     return kIOReturnSuccess;
 }
 
@@ -346,7 +568,7 @@ IOReturn AMDMacGPUFB::getAttribute(IOSelect attribute, uintptr_t *value) {
     if (!value) return kIOReturnBadArgument;
     switch (attribute) {
         case kIOHardwareCursorAttribute:
-            *value = 0; // Use software cursor until DCN HUBP cursor plane is wired
+            *value = 0;
             return kIOReturnSuccess;
         default:
             return super::getAttribute(attribute, value);
@@ -366,7 +588,11 @@ IOReturn AMDMacGPUFB::getAttributeForConnection(IOIndex connectIndex,
             if (value) *value = 0;
             return kIOReturnSuccess;
         case kConnectionSupportsHLDDCSense:
-            return kIOReturnUnsupported; // Milestone 4B: DCN AUX/I2C EDID read
+            if (fEdidValid) {
+                if (value) *value = 1;
+                return kIOReturnSuccess;
+            }
+            return kIOReturnUnsupported;
         default:
             return super::getAttributeForConnection(connectIndex, attribute, value);
     }
@@ -387,8 +613,7 @@ IOReturn AMDMacGPUFB::setAttributeForConnection(IOIndex connectIndex,
 }
 
 bool AMDMacGPUFB::hasDDCConnect(IOIndex connectIndex) {
-    (void)connectIndex;
-    return false; // Milestone 4B: DCN I2C/AUX DDC channel
+    return (connectIndex == 0) && fEdidValid;
 }
 
 IOReturn AMDMacGPUFB::getDDCBlock(IOIndex connectIndex,
@@ -397,20 +622,31 @@ IOReturn AMDMacGPUFB::getDDCBlock(IOIndex connectIndex,
                                   IOOptionBits options,
                                   UInt8 *data,
                                   IOByteCount *length) {
-    (void)connectIndex;
-    (void)blockNumber;
-    (void)blockType;
     (void)options;
-    (void)data;
-    (void)length;
-    return kIOReturnUnsupported;
+    if (connectIndex != 0 || !data || !length || blockType != kIODDCBlockTypeEDID) {
+        return kIOReturnUnsupported;
+    }
+    if (!fEdidValid || blockNumber == 0u) {
+        return kIOReturnUnsupported;
+    }
+
+    const size_t blockOffset = static_cast<size_t>(blockNumber - 1u) * 128u;
+    if (blockOffset + 128u > fEdidLen) {
+        return kIOReturnNoDevice;
+    }
+
+    const IOByteCount copyBytes = (*length < 128u) ? *length : 128u;
+    memcpy(data, fEdidRaw + blockOffset, static_cast<size_t>(copyBytes));
+    *length = copyBytes;
+    return kIOReturnSuccess;
 }
 
 void AMDMacGPUFB::stop(IOService *provider) {
     if (fBar5Map) {
         fBar5Map->release();
-        fBar5Map  = nullptr;
-        fMmioBase = nullptr;
+        fBar5Map      = nullptr;
+        fMmioBase     = nullptr;
+        fBar5Writable = false;
     }
     if (fBar5Desc) {
         fBar5Desc->release();

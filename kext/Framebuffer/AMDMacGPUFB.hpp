@@ -8,6 +8,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include "AMDGPUDcnAux.hpp"
 #include "AMDGPUDcnProbe.hpp"
 
 static constexpr IODisplayModeID kAMDMacGPUDefaultModeID = 1;
@@ -38,7 +39,7 @@ public:
     IOReturn        getCurrentDisplayMode(IODisplayModeID *displayMode,
                                           IOIndex *depth) override;
 
-    // Framebuffer geometry, timings, connection, and DDC overrides
+    // Framebuffer geometry, timings, connection, and DDC/EDID overrides
     IODeviceMemory *getVRAMRange() override;
     IOItemCount     getConnectionCount() override;
     IOReturn        getStartupDisplayMode(IODisplayModeID *displayMode,
@@ -74,6 +75,7 @@ private:
     IOMemoryDescriptor *fBar5Desc        = nullptr;
     IOMemoryMap        *fBar5Map         = nullptr;
     volatile uint32_t  *fMmioBase        = nullptr;
+    bool                fBar5Writable    = false;
 
     // Provider properties read from AMDGPUBringup
     uint32_t fDeviceId    = 0u;
@@ -84,21 +86,39 @@ private:
     uint64_t fBar5Size    = 0ULL;
 
     // Active inherited GOP / display mode state
-    uint64_t fFbPhysBase  = 0ULL;
-    uint64_t fFbByteSize  = 0ULL;
-    uint32_t fWidth       = 1024u;
-    uint32_t fHeight      = 768u;
-    uint32_t fRowBytes    = 4096u;
-    uint32_t fDepthBits   = 32u;
-    uint32_t fRefreshHz   = 60u;
+    uint64_t        fFbPhysBase     = 0ULL;
+    uint64_t        fFbByteSize     = 0ULL;
+    uint32_t        fGopWidth       = 1024u;
+    uint32_t        fGopHeight      = 768u;
+    uint32_t        fGopRowBytes    = 4096u;
+    uint32_t        fDepthBits      = 32u;
+    uint32_t        fRefreshHz      = 60u;
+    IODisplayModeID fCurrentModeId  = kAMDMacGPUDefaultModeID;
+    bool            fAllowSoftSet   = false;
 
+    // Milestone 4A/4B DCN, AUX EDID, and multi-mode state
     AMDGpuDmuInfo        fDmuInfo {};
     AMDGpuDcnTimingState fDcnState {};
+    uint8_t              fEdidRaw[kMaxEdidBytes] {};
+    size_t               fEdidLen         = 0u;
+    bool                 fEdidValid       = false;
+    int32_t              fAuxChannelUsed  = -1;
+    AMDGpuEdidSummary    fEdidSummary {};
+    AMDGpuModeTable      fModeTable {};
 
     static uint64_t readProviderUint(IOService *provider, const char *key);
-    uint32_t        readMmio32(uint32_t dwordReg) const;
-    void            probeDcnReadOnly();
-    void            publishFbTelemetry();
+    static uint32_t sAuxRead32(void *ctx, uint32_t dwordReg);
+    static void     sAuxWrite32(void *ctx, uint32_t dwordReg, uint32_t value);
+    static void     sAuxDelayUs(void *ctx, uint32_t microseconds);
+
+    bool                     ensureBar5Mapped(bool needWrite);
+    uint32_t                 readMmio32(uint32_t dwordReg) const;
+    void                     writeMmio32(uint32_t dwordReg, uint32_t value) const;
+    const AMDGpuDisplayMode *findMode(IODisplayModeID displayMode) const;
+    bool                     tryLoadInjectedEdid();
+    void                     probeDcnReadOnly();
+    void                     probeEdid();
+    void                     publishFbTelemetry();
 };
 
 #endif // AMDMACGPU_FB_HPP

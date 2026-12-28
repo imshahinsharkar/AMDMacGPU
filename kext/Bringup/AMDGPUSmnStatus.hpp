@@ -4,63 +4,100 @@
 #ifndef AMDGPU_SMN_STATUS_HPP
 #define AMDGPU_SMN_STATUS_HPP
 
+#include <stddef.h>
 #include <stdint.h>
 #include "AMDGPUDeviceTable.hpp"
 #include "AMDGPUIPDiscovery.hpp"
 
-static inline bool amdgpuRegValueValid(uint32_t v) {
-    return v != 0xFFFFFFFFu;
-}
+// UserClient selector for SMN / PSP / SMU firmware telemetry
+static constexpr uint32_t kSelectorGetFwStatus = 7u;
 
-static inline void amdgpuInitFwStatusLayout(const AMDGpuIpDiscoveryResult *ip,
-                                            AMDGpuFamily family,
-                                            uint32_t activeStage,
-                                            AMDGpuFwStatusOut *out) {
+// Family aliases aligned with AMDGPUDeviceTable.hpp
+static constexpr uint32_t kFamilyGfx9Apu  = kAmddgpuFamilyVega;
+static constexpr uint32_t kFamilyNavi2    = kAmddgpuFamilyNavi2;
+static constexpr uint32_t kFamilyNavi3    = kAmddgpuFamilyNavi3;
+static constexpr uint32_t kFamilyNavi4    = kAmddgpuFamilyNavi4;
+
+// NBIO indirect PCI index/data dword offsets (relative to NBIF/NBIO base)
+static constexpr uint32_t kNbioPcieIndex2Std  = 0x00000038u;
+static constexpr uint32_t kNbioPcieData2Std   = 0x0000003Cu;
+static constexpr uint32_t kNbioPcieIndex2V711 = 0x000000E0u;
+static constexpr uint32_t kNbioPcieData2V711  = 0x000000E4u;
+
+// SMN addresses for MP1 / SMU firmware telemetry
+static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03010A28u;
+static constexpr uint32_t kSmnMp1FwFlagsAddrV11 = 0x03B10A28u;
+static constexpr uint32_t kSmnMp1PubCtrlAddr    = 0x03B10A00u;
+
+// PSP / SMU status bitmasks
+static constexpr uint32_t kPspBootloaderReadyMask = 1u << 31;
+static constexpr uint32_t kPspSosAliveMask        = 1u << 30;
+static constexpr uint32_t kMp1FwFlagsIntrEnMask   = 1u << 0;
+static constexpr uint32_t kMp1FwFlagsReadyMask    = 1u << 1;
+static constexpr uint32_t kMp1FwFlagsResetMask    = 1u << 31;
+
+// Decoded firmware probe flags in AMDGpuFwStatusOut::probeFlags
+static constexpr uint32_t kFwFlagPspBootloaderReady = 1u << 0;
+static constexpr uint32_t kFwFlagPspSosAlive        = 1u << 1;
+static constexpr uint32_t kFwFlagSmuFwInterruptsEn  = 1u << 2;
+static constexpr uint32_t kFwFlagSmuResponseReady   = 1u << 3;
+static constexpr uint32_t kFwFlagSmuInReset         = 1u << 4;
+
+struct AMDGpuFwStatusOut {
+    uint32_t probeFlags;
+    uint32_t nbifBaseDword;
+    uint32_t pcieIndex2Reg;
+    uint32_t pcieData2Reg;
+    uint32_t smnMp1FwFlagsAddr;
+    uint32_t smnMp1PubCtrlAddr;
+    uint32_t mp0Major;
+    uint32_t mp0Minor;
+    uint32_t mp1Major;
+    uint32_t mp1Minor;
+    uint32_t mp0C2pMsg35;
+    uint32_t smnMp1FwFlags;
+    uint32_t smnMp1PubCtrl;
+    uint32_t smuRespReg;
+    uint32_t smuStatusCode;
+    uint32_t reserved;
+};
+
+static_assert(sizeof(AMDGpuFwStatusOut) == 64, "AMDGpuFwStatusOut ABI size mismatch");
+static_assert(alignof(AMDGpuFwStatusOut) == 4, "AMDGpuFwStatusOut ABI alignment mismatch");
+
+static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult *ip,
+                                                  uint32_t family,
+                                                  AMDGpuFwStatusOut *out) {
     if (!out) return;
     amdgpu_ip_detail::zeroBytes(out, sizeof(*out));
 
-    out->activeStage   = activeStage;
-    out->mp0C2pMsg33   = 0xFFFFFFFFu;
-    out->mp0C2pMsg35   = 0xFFFFFFFFu;
-    out->mp0C2pMsg81   = 0xFFFFFFFFu;
-    out->mp1C2pMsg82   = 0xFFFFFFFFu;
-    out->mp1C2pMsg90   = 0xFFFFFFFFu;
-    out->smnMp1FwFlags = 0xFFFFFFFFu;
-    out->smnMp1PubCtrl = 0xFFFFFFFFu;
-
-    uint32_t nbifBase = 0;
+    uint32_t nbifBase = 0u;
     bool hasNbif = false;
 
     if (ip) {
-        for (uint32_t i = 0; i < ip->totalBlocks; ++i) {
+        for (uint32_t i = 0u; i < ip->totalBlocks; ++i) {
             const AMDGpuIpBlockOut &b = ip->blocks[i];
-            if (b.dieId != 0 || b.instanceNumber != 0) continue;
+            if (b.dieId != 0u || b.instanceNumber != 0u || b.numBaseAddress == 0u) continue;
 
-            if (b.hwId == 108 && !hasNbif) { // NBIF / NBIO
-                hasNbif        = true;
-                out->nbifMajor = b.major;
-                out->nbifMinor = b.minor;
-                nbifBase       = static_cast<uint32_t>(b.baseAddresses[0]);
-            } else if (b.hwId == 255 && out->mp0Major == 0) { // MP0 (PSP)
-                out->mp0Major     = b.major;
-                out->mp0Minor     = b.minor;
-                out->mp0BaseDword = static_cast<uint32_t>(b.baseAddresses[0]);
-            } else if (b.hwId == 1 && out->mp1Major == 0) { // MP1 (SMU)
-                out->mp1Major     = b.major;
-                out->mp1Minor     = b.minor;
-                out->mp1BaseDword = static_cast<uint32_t>(b.baseAddresses[0]);
+            if (b.hwId == 3u && !hasNbif) { // NBIO / NBIF
+                nbifBase = static_cast<uint32_t>(b.baseAddresses[0]);
+                hasNbif = true;
+            } else if (b.hwId == 1u) { // MP0 / PSP
+                out->mp0Major = b.major;
+                out->mp0Minor = b.minor;
+            } else if (b.hwId == 2u) { // MP1 / SMU
+                out->mp1Major = b.major;
+                out->mp1Minor = b.minor;
             }
         }
     }
 
-    const bool isNbioV711 = (out->nbifMajor == 7 && out->nbifMinor == 11);
-    out->pcieIndex2Reg = nbifBase + (isNbioV711 ? kNbioPcieIndex2V711 : kNbioPcieIndex2Std);
-    out->pcieData2Reg  = nbifBase + (isNbioV711 ? kNbioPcieData2V711  : kNbioPcieData2Std);
+    const bool isNbioV711 = (family == kFamilyNavi3 || family == kFamilyNavi4);
+    const bool useLegacyV9Smn = (out->mp1Major == 0u && family == kFamilyGfx9Apu);
 
-    const bool useLegacyV9Smn =
-        (out->mp1Major > 0 && out->mp1Major < 11) ||
-        (out->mp1Major == 0 && family == kFamilyGfx9Apu);
-
+    out->nbifBaseDword     = nbifBase;
+    out->pcieIndex2Reg     = nbifBase + (isNbioV711 ? kNbioPcieIndex2V711 : kNbioPcieIndex2Std);
+    out->pcieData2Reg      = nbifBase + (isNbioV711 ? kNbioPcieData2V711 : kNbioPcieData2Std);
     out->smnMp1FwFlagsAddr = useLegacyV9Smn ? kSmnMp1FwFlagsAddrV9 : kSmnMp1FwFlagsAddrV11;
     out->smnMp1PubCtrlAddr = kSmnMp1PubCtrlAddr;
 }
@@ -68,33 +105,25 @@ static inline void amdgpuInitFwStatusLayout(const AMDGpuIpDiscoveryResult *ip,
 static inline void amdgpuDecodeFwStatusFlags(AMDGpuFwStatusOut *out) {
     if (!out) return;
 
-    // Clear derived status bits before recomputing
     out->probeFlags &= ~(kFwFlagPspBootloaderReady |
                          kFwFlagPspSosAlive |
                          kFwFlagSmuFwInterruptsEn |
                          kFwFlagSmuResponseReady |
                          kFwFlagSmuInReset);
 
-    if (amdgpuRegValueValid(out->mp0C2pMsg35) &&
-        (out->mp0C2pMsg35 & kPspBootloaderReadyMask) != 0) {
+    if ((out->mp0C2pMsg35 & kPspBootloaderReadyMask) != 0u) {
         out->probeFlags |= kFwFlagPspBootloaderReady;
     }
-
-    if (amdgpuRegValueValid(out->mp0C2pMsg81) && out->mp0C2pMsg81 != 0) {
+    if ((out->mp0C2pMsg35 & kPspSosAliveMask) != 0u) {
         out->probeFlags |= kFwFlagPspSosAlive;
     }
-
-    if (amdgpuRegValueValid(out->smnMp1FwFlags) &&
-        (out->smnMp1FwFlags & kMp1FwFlagsIntrEnMask) != 0) {
+    if ((out->smnMp1FwFlags & kMp1FwFlagsIntrEnMask) != 0u) {
         out->probeFlags |= kFwFlagSmuFwInterruptsEn;
     }
-
-    if (amdgpuRegValueValid(out->mp1C2pMsg90) && out->mp1C2pMsg90 == 1u) {
+    if ((out->smnMp1FwFlags & kMp1FwFlagsReadyMask) != 0u) {
         out->probeFlags |= kFwFlagSmuResponseReady;
     }
-
-    if (amdgpuRegValueValid(out->smnMp1PubCtrl) &&
-        (out->smnMp1PubCtrl & kMp1PubCtrlResetMask) != 0) {
+    if ((out->smnMp1FwFlags & kMp1FwFlagsResetMask) != 0u || out->smuStatusCode == 0xFFu) {
         out->probeFlags |= kFwFlagSmuInReset;
     }
 }

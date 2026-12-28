@@ -788,18 +788,20 @@ static inline AMDGpuM6StatusCode amdgpuBuildIhRingConfig(const AMDGpuIhRingConfi
     if ((cfg.ihRingPhysAddr & (kM6PageSizeBytes - 1ULL)) != 0ULL) return kM6ErrUnaligned;
     if ((cfg.ihWptrPhysAddr & 0x3ULL) != 0ULL)                    return kM6ErrUnaligned;
 
+    const uint64_t ringAddr64 = cfg.ihRingPhysAddr;
+    const uint64_t wptrAddr64 = cfg.ihWptrPhysAddr;
     const uint32_t rbSizeLog2 = amdgpuLog2Pow2U32(cfg.ringSizeBytes / 4u) & 0x1Fu;
     const uint32_t baseCntl   = (rbSizeLog2 << 1) | kIhRbCntlWptrWbEnBit;
 
     out->valid          = true;
-    out->ihRingPhysAddr = cfg.ihRingPhysAddr;
-    out->ihWptrPhysAddr = cfg.ihWptrPhysAddr;
+    out->ihRingPhysAddr = ringAddr64;
+    out->ihWptrPhysAddr = wptrAddr64;
     out->ringSizeBytes  = cfg.ringSizeBytes;
     out->ivEntryBytes   = cfg.ivEntryBytes;
-    out->ihBase         = static_cast<uint32_t>((cfg.ihRingPhysAddr >> 8) & 0xFFFFFFFFULL);
-    out->ihBaseHi       = static_cast<uint32_t>((cfg.ihRingPhysAddr >> 40) & 0x000000FFULL);
-    out->wptrAddrLo     = static_cast<uint32_t>(cfg.ihWptrPhysAddr & 0xFFFFFFFFULL);
-    out->wptrAddrHi     = static_cast<uint32_t>((cfg.ihWptrPhysAddr >> 32) & 0xFFFFFFFFULL);
+    out->ihBase         = static_cast<uint32_t>((ringAddr64 >> 8) & 0xFFFFFFFFULL);
+    out->ihBaseHi       = static_cast<uint32_t>((ringAddr64 >> 40) & 0x000000FFULL);
+    out->wptrAddrLo     = static_cast<uint32_t>(wptrAddr64 & 0xFFFFFFFFULL);
+    out->wptrAddrHi     = static_cast<uint32_t>((wptrAddr64 >> 32) & 0xFFFFFFFFULL);
     out->rbCntlDisabled = baseCntl;
     out->rbCntlEnabled  = baseCntl | kIhRbCntlEnableBit;
     out->ihCntlEnabled  = (cfg.cntlOverride != 0u) ? cfg.cntlOverride : kIhCntlIntrEnBit;

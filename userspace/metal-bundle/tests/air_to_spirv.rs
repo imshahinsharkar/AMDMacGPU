@@ -44,18 +44,13 @@ fn refuses_profile_missing_buffer_device_address() {
     )
     .expect("fixture must be valid JSON");
 
-    if let Some(features) = value
-        .get_mut("profiles")
-        .and_then(|p| p.get_mut("AMDMacGPU_RADV_Vulkan13_Baseline"))
-        .and_then(|prof| prof.get_mut("capabilities"))
-        .and_then(|caps| caps.get_mut("features"))
+    let features = value
+        .get_mut("capabilities")
+        .and_then(|caps| caps.get_mut("radv_vk13_core"))
+        .and_then(|block| block.get_mut("features"))
         .and_then(|f| f.as_object_mut())
-    {
-        features.insert(
-            "bufferDeviceAddress".to_string(),
-            serde_json::Value::Bool(false),
-        );
-    }
+        .expect("capabilities.radv_vk13_core.features object must exist");
+    features.remove("bufferDeviceAddress");
 
     let mutated = serde_json::to_string(&value).expect("serialize mutated profile");
     let res = DeviceDescription::from_khronos_json(
@@ -64,10 +59,17 @@ fn refuses_profile_missing_buffer_device_address() {
     );
     eprintln!("mutated profile parse result: {res:?}");
 
-    if let Ok(desc) = res {
-        assert!(
+    match res {
+        Ok(desc) => assert!(
             !desc.features.contains(&VkFeature::BufferDeviceAddress),
-            "expected missing bufferDeviceAddress to be rejected or disabled"
-        );
+            "expected missing bufferDeviceAddress to be omitted from DeviceDescription features"
+        ),
+        Err(err) => {
+            let msg = format!("{err:?}");
+            assert!(
+                !msg.contains("has no capabilities list"),
+                "profile failed due to schema mismatch rather than missing bufferDeviceAddress: {msg}"
+            );
+        }
     }
 }

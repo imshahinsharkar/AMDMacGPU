@@ -74,6 +74,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache Cargo registry, git checkouts, and target artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            userspace/metal-bundle/target
+          key: cargo-macos-15-${{ hashFiles('userspace/metal-bundle/Cargo.lock', 'userspace/metal-bundle/Cargo.toml') }}
+          restore-keys: |
+            cargo-macos-15-
+
       - name: Run bring-up and SMN unit tests
         if: >-
           github.event_name == 'workflow_dispatch' ||
@@ -82,12 +96,12 @@ jobs:
         run: |
           set -euo pipefail
           clang++ -std=c++17 -Wall -Wextra -Werror \
-            -Itests/../kext/Bringup \
+            -Ikext/Bringup \
             tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
           /tmp/ip_discovery_test
 
           clang++ -std=c++17 -Wall -Wextra -Werror \
-            -Itests/../kext/Bringup \
+            -Ikext/Bringup \
             tests/smn_status_test.cpp -o /tmp/smn_status_test
           /tmp/smn_status_test
 

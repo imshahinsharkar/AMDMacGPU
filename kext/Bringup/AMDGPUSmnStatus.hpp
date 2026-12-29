@@ -26,8 +26,8 @@ static constexpr uint32_t kNbioPcieIndex2V711 = 0x0000000Eu;
 static constexpr uint32_t kNbioPcieData2V711  = 0x0000000Fu;
 
 // SMN addresses for MP1 / SMU firmware telemetry
-static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03010A28u;
-static constexpr uint32_t kSmnMp1FwFlagsAddrV11 = 0x03B10A28u;
+static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03010024u;
+static constexpr uint32_t kSmnMp1FwFlagsAddrV11 = 0x03B10024u;
 static constexpr uint32_t kSmnMp1PubCtrlAddr    = 0x03B10A00u;
 
 // PSP / SMU status bitmasks

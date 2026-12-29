@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::path::PathBuf;
+use metal2vulkan::DeviceDescription;
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -15,9 +16,9 @@ fn translates_and_validates_compute_and_vertex_air() {
     let profile_json = std::fs::read_to_string(&profile_path)
         .expect("radv_vulkan13_profile.json should be readable");
 
-    let parsed = metal2vulkan::profile::DeviceDescription::from_khronos_json(
+    let parsed = DeviceDescription::from_khronos_json(
         &profile_json,
-        "AMDMacGPU_RADV_Vulkan13_Baseline",
+        Some("AMDMacGPU_RADV_Vulkan13_Baseline"),
     );
 
     if let Err(ref err) = parsed {
@@ -54,9 +55,9 @@ fn refuses_profile_missing_buffer_device_address() {
     }
 
     let mutated = serde_json::to_string(&value).expect("serialize mutated profile");
-    let res = metal2vulkan::profile::DeviceDescription::from_khronos_json(
+    let res = DeviceDescription::from_khronos_json(
         &mutated,
-        "AMDMacGPU_RADV_Vulkan13_Baseline",
+        Some("AMDMacGPU_RADV_Vulkan13_Baseline"),
     );
 
     if let Ok(desc) = res {

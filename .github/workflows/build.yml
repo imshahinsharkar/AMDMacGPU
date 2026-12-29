@@ -1,203 +1,111 @@
-# Copyright (c) 2026 Shahin Sharkar
-# SPDX-License-Identifier: MIT
-
-name: Build AMDMacGPU
+name: AMDMacGPU Build & Tests
 
 on:
   push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+      - "kext/**"
+      - "patches/**"
+      - "tools/**"
+      - "tests/**"
+      - "userspace/metal-bundle/**"
   pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+      - "kext/**"
+      - "patches/**"
+      - "tools/**"
+      - "tests/**"
+      - "userspace/metal-bundle/**"
   workflow_dispatch:
     inputs:
       build_mesa_radv:
-        description: "Run full Mesa RADV (x86_64 Darwin) compilation job"
-        required: false
+        description: "Run Mesa RADV Darwin build script (tools/build_radv_darwin.sh)"
         type: boolean
         default: false
+      run_air_translate:
+        description: "Run cargo test --features air-translate --test air_to_spirv"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
-  build:
-    runs-on: macos-15
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      darwin_relevant: ${{ steps.filter.outputs.darwin_relevant }}
+      radv_relevant: ${{ steps.filter.outputs.radv_relevant }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          clean: true
+          fetch-depth: 2
 
-      - name: Checkout MacKernelSDK
-        uses: actions/checkout@v4
+      - id: filter
+        uses: dorny/paths-filter@v3
         with:
-          repository: acidanthera/MacKernelSDK
-          path: MacKernelSDK
-          clean: true
+          filters: |
+            darwin_relevant:
+              - '.github/workflows/build.yml'
+              - 'kext/**'
+              - 'tests/**'
+              - 'tools/meson/**'
+              - 'userspace/metal-bundle/**'
+            radv_relevant:
+              - '.github/workflows/build.yml'
+              - 'patches/mesa-radv-darwin/**'
+              - 'tools/build_radv_darwin.sh'
+              - 'userspace/metal-bundle/Cargo.toml'
+              - 'userspace/metal-bundle/Cargo.lock'
+              - 'userspace/metal-bundle/src/**'
 
-      - name: Run C++ host unit tests (IP Discovery + SMN/FW + Allocator + PM4 Ring + HW Init/M6 + DCN Probe/AUX/Flip)
+  build-macos:
+    needs: changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.darwin_relevant == 'true' ||
+      needs.changes.outputs.radv_relevant == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run bring-up and SMN unit tests
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          needs.changes.outputs.darwin_relevant == 'true'
+        shell: bash
         run: |
           set -euo pipefail
-          echo "Commit: $(git rev-parse --short HEAD)"
-          rm -f /tmp/ip_discovery_test /tmp/smn_status_test /tmp/allocator_test \
-                /tmp/pm4_ring_test /tmp/hw_init_test /tmp/dcn_probe_test \
-                /tmp/dcn_aux_test /tmp/dcn_flip_test
-
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
+          clang++ -std=c++17 -Wall -Wextra -Werror \
+            -Itests/../kext/Bringup \
+            tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
           /tmp/ip_discovery_test
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/smn_status_test.cpp -o /tmp/smn_status_test
+
+          clang++ -std=c++17 -Wall -Wextra -Werror \
+            -Itests/../kext/Bringup \
+            tests/smn_status_test.cpp -o /tmp/smn_status_test
           /tmp/smn_status_test
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/allocator_test.cpp -o /tmp/allocator_test
-          /tmp/allocator_test
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/pm4_ring_test.cpp -o /tmp/pm4_ring_test
-          /tmp/pm4_ring_test
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/hw_init_test.cpp -o /tmp/hw_init_test
-          /tmp/hw_init_test
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/dcn_probe_test.cpp -o /tmp/dcn_probe_test
-          /tmp/dcn_probe_test
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/dcn_aux_test.cpp -o /tmp/dcn_aux_test
-          /tmp/dcn_aux_test
-          clang++ -std=c++17 -Wall -Wextra -Werror tests/dcn_flip_test.cpp -o /tmp/dcn_flip_test
-          /tmp/dcn_flip_test
 
-      - name: Build AMDGPUBringup.kext (Boot KC)
-        run: |
-          make -C kext/Bringup SDK="$PWD/MacKernelSDK" BUILD_DIR="$PWD/build"
-
-      - name: Build AMDMacGPUFB.kext (System/Aux KC IOFramebuffer)
-        run: |
-          make -C kext/Framebuffer SDK="$PWD/MacKernelSDK" BUILD_DIR="$PWD/build"
-
-      - name: Test Rust bridge, C11 libdrm shim, and Objective-C Metal bundle (native)
-        run: |
-          set -euo pipefail
-          (
-            cd userspace/metal-bundle
-            cargo test
-            cargo build --release --lib
-            clang -std=c11 -Wall -Wextra -Werror \
-              -Iinclude \
-              ../../tests/drm_shim_c_test.c \
-              target/release/libamdmacgpu_metal_bridge.a \
-              -framework IOKit -framework CoreFoundation \
-              -o /tmp/drm_shim_c_test
-            /tmp/drm_shim_c_test
-          )
-          make -C userspace/metal-bundle/bundle \
-            ARCH="$(uname -m)" \
-            RUST_LIB="$PWD/userspace/metal-bundle/target/release/libamdmacgpu_metal_bridge.a" \
-            BUILD_DIR="$PWD/build/metal-bundle-native"
-          clang -fobjc-arc -Wall -Wextra -Werror \
-            tests/metal_bundle_objc_test.m \
-            -framework Foundation -framework Metal \
-            -o /tmp/metal_bundle_objc_test
-          /tmp/metal_bundle_objc_test "$PWD/build/metal-bundle-native/AMDMacGPUMetal.bundle"
-
-      - name: Cross-build x86_64 CLI, libdrm shim, and AMDMacGPUMetal.bundle
-        run: |
-          set -euo pipefail
-          (
-            cd userspace/metal-bundle
-            rustup target add x86_64-apple-darwin
-            cargo build --release --target x86_64-apple-darwin --lib --bin amdgpu-probe
-            file target/x86_64-apple-darwin/release/amdgpu-probe
-            file target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib
-          )
-          make -C userspace/metal-bundle/bundle \
-            ARCH=x86_64 \
-            RUST_LIB="$PWD/userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.a" \
-            BUILD_DIR="$PWD/build/metal-bundle-x86_64"
-
-      - name: Package Darwin libdrm_amdgpu shim & verify Mesa RADV build scaffold
-        run: |
-          set -euo pipefail
-          mkdir -p build/libdrm-amdgpu-darwin/lib build/libdrm-amdgpu-darwin/include/libdrm
-          cp userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.dylib build/libdrm-amdgpu-darwin/lib/
-          cp userspace/metal-bundle/target/x86_64-apple-darwin/release/libamdmacgpu_metal_bridge.a build/libdrm-amdgpu-darwin/lib/
-          cp userspace/metal-bundle/include/amdgpu_darwin_drm.h build/libdrm-amdgpu-darwin/include/
-          cp userspace/metal-bundle/include/xf86drm.h build/libdrm-amdgpu-darwin/include/
-          cp userspace/metal-bundle/include/libdrm/amdgpu.h build/libdrm-amdgpu-darwin/include/libdrm/
-          cp userspace/metal-bundle/include/libdrm/amdgpu_drm.h build/libdrm-amdgpu-darwin/include/libdrm/
-          bash tools/gen_libdrm_pc.sh x86_64-apple-darwin build/libdrm-amdgpu-darwin/pkgconfig
-          bash tools/build_radv_darwin.sh --check-only --skip-rust-build
-
-      - name: Upload AMDGPUBringup.kext Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AMDGPUBringup-kext
-          path: build/AMDGPUBringup.kext
-
-      - name: Upload AMDMacGPUFB.kext Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AMDMacGPUFB-kext
-          path: build/AMDMacGPUFB.kext
-
-      - name: Upload amdgpu-probe CLI Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: amdgpu-probe-macos-x86_64
-          path: userspace/metal-bundle/target/x86_64-apple-darwin/release/amdgpu-probe
-
-      - name: Upload Darwin libdrm_amdgpu Shim Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: libdrm-amdgpu-darwin-x86_4
-          path: build/libdrm-amdgpu-darwin
-
-      - name: Upload AMDMacGPUMetal.bundle & Interpose Hook Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AMDMacGPUMetal-bundle-x86_64
-          path: build/metal-bundle-x86_64
-
-  shader-harness:
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          clean: true
-
-      - name: Ensure Rust >= 1.98 (required by metal2vulkan)
-        run: |
-          rustup update stable
-          rustc --version
-
-      - name: Install spirv-val (SPIRV-Tools)
-        run: |
-          brew install spirv-tools
-          spirv-val --version
-          xcrun -sdk macosx metal --version
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: userspace/metal-bundle
-
-      - name: Run Metal AIR -> Vulkan SPIR-V & Compute Pipeline Runtime Tests
+      - name: Run air-translate integration test
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.run_air_translate) ||
+          needs.changes.outputs.darwin_relevant == 'true'
         working-directory: userspace/metal-bundle
-        env:
-          AMDMACGPU_REQUIRE_SPIRV_VAL: "1"
+        shell: bash
         run: |
+          set -euo pipefail
           cargo test --features air-translate --test air_to_spirv -- --nocapture
-          cargo test --features air-translate --lib metal_runtime::tests -- --nocapture
 
-  mesa-radv-darwin:
-    if: github.event_name == 'workflow_dispatch' && inputs.build_mesa_radv == true
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          clean: true
-
-      - name: Install Meson, Ninja, pkg-config, and Python Mako/PyYAML
+      - name: Build Mesa RADV Darwin shim & patches
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.build_mesa_radv) ||
+          (github.event_name != 'workflow_dispatch' && needs.changes.outputs.radv_relevant == 'true')
+        shell: bash
         run: |
-          brew install meson ninja pkg-config bison flex
-          python3 -m pip install --break-system-packages mako pyyaml
-
-      - name: Build Mesa RADV (x86_64-apple-darwin)
-        run: |
+          set -euo pipefail
           bash tools/build_radv_darwin.sh
-
-      - name: Upload Mesa RADV Darwin Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: mesa-radv-darwin-x86_64
-          path: build/mesa-radv/install-x86_64

@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Shahin Sharkar
 // SPDX-License-Identifier: MIT
 
+use metal2vulkan::device::{DeviceDescription, VkFeature};
 use std::path::PathBuf;
-use metal2vulkan::device::DeviceDescription;
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -30,7 +30,7 @@ fn translates_and_validates_compute_and_vertex_air() {
 
     let desc = parsed.expect("Khronos Vulkan profile JSON should parse cleanly");
     assert!(
-        desc.features.buffer_device_address,
+        desc.features.contains(&VkFeature::BufferDeviceAddress),
         "bufferDeviceAddress must be enabled in RADV Vulkan 1.3 baseline profile"
     );
 }
@@ -51,7 +51,10 @@ fn refuses_profile_missing_buffer_device_address() {
         .and_then(|caps| caps.get_mut("features"))
         .and_then(|f| f.as_object_mut())
     {
-        features.insert("bufferDeviceAddress".to_string(), serde_json::Value::Bool(false));
+        features.insert(
+            "bufferDeviceAddress".to_string(),
+            serde_json::Value::Bool(false),
+        );
     }
 
     let mutated = serde_json::to_string(&value).expect("serialize mutated profile");
@@ -62,7 +65,7 @@ fn refuses_profile_missing_buffer_device_address() {
 
     if let Ok(desc) = res {
         assert!(
-            !desc.features.buffer_device_address,
+            !desc.features.contains(&VkFeature::BufferDeviceAddress),
             "expected missing bufferDeviceAddress to be rejected or disabled"
         );
     }

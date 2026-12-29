@@ -1,16 +1,14 @@
 From: Shahin Sharkar <dev@shahins.eu.cc>
 Subject: [PATCH 2/2] amd/radv: route DRM open/close/ioctl through Darwin libdrm shim
 
-- Guard drm_ioctl() in src/util/os_drm.h to dispatch through drmIoctl() when LIBDRM_DARWIN_SHIM is active
-- Provide os_drm_open()/os_drm_close() helpers using drmDarwinOpenRenderNode() on Darwin so RADV does not open Linux /dev/dri/renderD*
-- Use os_drm_open()/os_drm_close() in radv_physical_device.c device enumeration
-
+diff --git a/src/util/os_drm.h b/src/util/os_drm.h
 --- a/src/util/os_drm.h
 +++ b/src/util/os_drm.h
-@@ -18,6 +18,22 @@
+@@ -18,6 +18,38 @@
  #include <xf86drm.h>
  
- static inline int
++#if defined(__APPLE__)
++static inline int
 +os_drm_open(const char *path, int flags)
 +{
 +#if defined(LIBDRM_DARWIN_SHIM)
@@ -30,8 +28,9 @@ Subject: [PATCH 2/2] amd/radv: route DRM open/close/ioctl through Darwin libdrm 
 +   return close(fd);
 +#endif
 +}
++#endif
 +
-+static inline int
+ static inline int
  drm_ioctl(int fd, unsigned long request, void *arg)
  {
 +#if defined(LIBDRM_DARWIN_SHIM)
@@ -44,16 +43,18 @@ Subject: [PATCH 2/2] amd/radv: route DRM open/close/ioctl through Darwin libdrm 
     return ret;
 +#endif
  }
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -2320,7 +2320,7 @@ radv_physical_device_try_create(struct radv_instance *instance,
+@@ -2320,7 +2320,7 @@
     const char *path = drm_device->nodes[DRM_NODE_RENDER];
 -   fd = open(path, O_RDWR | O_CLOEXEC);
 +   fd = os_drm_open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0)
        return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
                         "Could not open device %s: %m", path);
-@@ -2340,7 +2340,7 @@ fail_fd:
+@@ -2340,7 +2340,7 @@
+ fail_fd:
 -   close(fd);
 +   os_drm_close(fd);
     return result;

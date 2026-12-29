@@ -102,11 +102,13 @@ static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult
 
     const bool isNbioV711    = (family == kFamilyRdna3 || family == kFamilyNavi4);
     const bool useLegacyV9Smn = (out->mp1Major == 0u && family == kFamilyGfx9Apu);
+    const uint32_t idxOffset  = isNbioV711 ? kNbioPcieIndex2V711 : kNbioPcieIndex2Std;
+    const uint32_t dataOffset = isNbioV711 ? kNbioPcieData2V711  : kNbioPcieData2Std;
 
     out->family            = family;
     out->nbifBaseDword     = nbifBase;
-    out->pcieIndex2Reg     = nbifBase + (isNbioV711 ? kNbioPcieIndex2V711 : kNbioPcieIndex2Std);
-    out->pcieData2Reg      = nbifBase + (isNbioV711 ? kNbioPcieData2V711 : kNbioPcieData2Std);
+    out->pcieIndex2Reg     = nbifBase + idxOffset;
+    out->pcieData2Reg      = nbifBase + dataOffset;
     out->smnMp1FwFlagsAddr = useLegacyV9Smn ? kSmnMp1FwFlagsAddrV9 : kSmnMp1FwFlagsAddrV11;
     out->smnMp1PubCtrlAddr = kSmnMp1PubCtrlAddr;
 }

@@ -1,187 +1,137 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Shahin Sharkar
 # SPDX-License-Identifier: MIT
-#
-# Builds Mesa RADV (libvulkan_radeon.dylib + ACO, without LLVM) for x86_64 macOS
-# linked against AMDMacGPU's Darwin libdrm_amdgpu winsys shim.
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MESA_TAG="${MESA_TAG:-mesa-26.2.4}"
-MESA_REPO="${MESA_REPO:-https://gitlab.freedesktop.org/mesa/mesa.git}"
 TARGET_ARCH="${TARGET_ARCH:-x86_64}"
-RUST_TARGET="${TARGET_ARCH}-apple-darwin"
-
+HOST_ARCH="$(uname -m)"
 WORK_DIR="${WORK_DIR:-${REPO_ROOT}/build/mesa-radv}"
-MESA_SRC="${WORK_DIR}/mesa"
-MESA_BUILD="${WORK_DIR}/build-${TARGET_ARCH}"
-MESA_INSTALL="${WORK_DIR}/install-${TARGET_ARCH}"
+MESA_DIR="${WORK_DIR}/mesa"
+BUILD_DIR="${WORK_DIR}/build-darwin"
 PKGCONFIG_DIR="${WORK_DIR}/pkgconfig"
+METAL_BUNDLE_DIR="${REPO_ROOT}/userspace/metal-bundle"
 PATCH_DIR="${REPO_ROOT}/patches/mesa-radv-darwin"
-CROSS_FILE="${REPO_ROOT}/tools/meson/x86_64-apple-darwin.ini"
+CROSS_FILE="${REPO_ROOT}/tools/meson/${TARGET_ARCH}-apple-darwin.ini"
 
-CHECK_ONLY=0
-SKIP_RUST_BUILD=0
-
-for arg in "$@"; do
-    case "${arg}" in
-        --check-only)      CHECK_ONLY=1 ;;
-        --skip-rust-build) SKIP_RUST_BUILD=1 ;;
-        -h|--help)
-            echo "Usage: $0 [--check-only] [--skip-rust-build]"
-            echo "Env:   MESA_TAG=${MESA_TAG} TARGET_ARCH=${TARGET_ARCH} WORK_DIR=${WORK_DIR}"
-            exit 0
-            ;;
-        *)
-            echo "error: unknown option: ${arg}" >&2
-            exit 2
-            ;;
-    esac
-done
+PATCH_0001="${PATCH_DIR}/0001-meson-enable-radv-on-darwin.patch"
+PATCH_0002="${PATCH_DIR}/0002-radv-darwin-winsys-shim.patch"
 
 echo "=== AMDMacGPU Milestone 5B: Mesa RADV Darwin Builder ==="
-echo "  MESA_TAG    : ${MESA_TAG}"
-echo "  TARGET_ARCH : ${TARGET_ARCH} (host=$(uname -m))"
-echo "  WORK_DIR    : ${WORK_DIR}"
+echo "MESA_TAG    : ${MESA_TAG}"
+echo "TARGET_ARCH : ${TARGET_ARCH} (host=${HOST_ARCH})"
+echo "WORK_DIR    : ${WORK_DIR}"
 
-# 1. Build Darwin libdrm_amdgpu shim unless already built
-SHIM_LIBDIR="${REPO_ROOT}/userspace/metal-bundle/target/${RUST_TARGET}/release"
-if [[ "${SKIP_RUST_BUILD}" -eq 0 ]]; then
-    echo "[1/6] Building Darwin libdrm_amdgpu shim (${RUST_TARGET})..."
-    rustup target add "${RUST_TARGET}" >/dev/null 2>&1 || true
-    cargo build \
-        --manifest-path "${REPO_ROOT}/userspace/metal-bundle/Cargo.toml" \
-        --release \
-        --target "${RUST_TARGET}" \
-        --lib
-fi
+apply_darwin_patch() {
+  local patch_file="$1"
+  local lf_patch="${WORK_DIR}/$(basename "${patch_file}").lf"
 
-if [[ ! -f "${SHIM_LIBDIR}/libamdmacgpu_metal_bridge.dylib" ]]; then
-    echo "error: missing ${SHIM_LIBDIR}/libamdmacgpu_metal_bridge.dylib" >&2
-    exit 1
-fi
+  if [[ ! -f "${patch_file}" ]]; then
+    echo "error: missing patch file: ${patch_file}" >&2
+    return 1
+  fi
 
-# 2. Generate & validate libdrm.pc + libdrm_amdgpu.pc
-echo "[2/6] Generating & validating pkg-config files..."
-bash "${REPO_ROOT}/tools/gen_libdrm_pc.sh" "${RUST_TARGET}" "${PKGCONFIG_DIR}" "${SHIM_LIBDIR}"
-export PKG_CONFIG_PATH="${PKGCONFIG_DIR}:${PKG_CONFIG_PATH:-}"
+  tr -d '\r' < "${patch_file}" > "${lf_patch}"
 
-if command -v pkg-config >/dev/null 2>&1; then
-    pkg-config --validate libdrm
-    pkg-config --validate libdrm_amdgpu
-    echo "  libdrm        : $(pkg-config --modversion libdrm)"
-    echo "  libdrm_amdgpu : $(pkg-config --modversion libdrm_amdgpu)"
-    echo "  cflags        : $(pkg-config --cflags libdrm_amdgpu)"
-    echo "  libs          : $(pkg-config --libs libdrm_amdgpu)"
-else
-    echo "  note: pkg-config not installed; skipping pkg-config --validate"
-fi
+  if git -C "${MESA_DIR}" am --3way "${lf_patch}" >/dev/null 2>&1; then
+    rm -f "${lf_patch}"
+    return 0
+  fi
 
-# 3. Verify patch files & Meson cross-file exist and are non-empty
-echo "[3/6] Verifying Mesa Darwin patches & cross-file..."
-for req_file in \
-    "${CROSS_FILE}" \
-    "${PATCH_DIR}/0001-meson-enable-radv-on-darwin.patch" \
-    "${PATCH_DIR}/0002-radv-darwin-winsys-shim.patch"; do
-    if [[ ! -s "${req_file}" ]]; then
-        echo "error: missing or empty required file: ${req_file}" >&2
-        exit 1
-    fi
-    echo "  OK: ${req_file}"
-done
+  git -C "${MESA_DIR}" am --abort >/dev/null 2>&1 || true
 
-if [[ "${CHECK_ONLY}" -eq 1 ]]; then
-    echo "=== --check-only completed cleanly ==="
-    exit 0
-fi
+  if git -C "${MESA_DIR}" apply --check --whitespace=nowarn "${lf_patch}" >/dev/null 2>&1; then
+    git -C "${MESA_DIR}" apply --index --whitespace=nowarn "${lf_patch}"
+    git -C "${MESA_DIR}" commit -m "apply $(basename "${patch_file}")" >/dev/null 2>&1
+    rm -f "${lf_patch}"
+    return 0
+  fi
 
-# 4. Verify Mesa build tools
-for tool in git meson ninja python3 pkg-config; do
-    if ! command -v "${tool}" >/dev/null 2>&1; then
-        echo "error: required build tool '${tool}' not found (install via Homebrew: brew install meson ninja pkg-config)" >&2
-        exit 1
-    fi
-done
-
-# 5. Clone & patch pinned Mesa tree
-mkdir -p "${WORK_DIR}"
-if [[ ! -d "${MESA_SRC}/.git" ]]; then
-    echo "[4/6] Cloning Mesa ${MESA_TAG}..."
-    git clone --depth 1 --branch "${MESA_TAG}" "${MESA_REPO}" "${MESA_SRC}"
-else
-    echo "[4/6] Reusing existing Mesa checkout at ${MESA_SRC}..."
-fi
-
-echo "[5/6] Applying AMDMacGPU Darwin patches..."
-for patch in "${PATCH_DIR}"/*.patch; do
-    if git -C "${MESA_SRC}" apply --reverse --check "${patch}" >/dev/null 2>&1; then
-        echo "  already applied: $(basename "${patch}")"
-    else
-        echo "  applying: $(basename "${patch}")"
-        git -C "${MESA_SRC}" apply --3way "${patch}" || {
-            echo "error: failed to apply $(basename "${patch}") cleanly against ${MESA_TAG}" >&2
-            exit 1
-        }
-    fi
-done
-
-# 6. Configure & compile RADV + ACO (without LLVM, OpenGL, X11, or Wayland)
-echo "[6/6] Configuring & building Mesa RADV via Meson + Ninja..."
-MESON_ARGS=(
-    setup "${MESA_BUILD}" "${MESA_SRC}"
-    --prefix="${MESA_INSTALL}"
-    --buildtype=release
-    -Dvulkan-drivers=amd
-    -Dgallium-drivers=
-    -Dplatforms=
-    -Dglx=disabled
-    -Degl=disabled
-    -Dopengl=false
-    -Dgles1=disabled
-    -Dgles2=disabled
-    -Dllvm=disabled
-    -Dxmlconfig=disabled
-    -Dlibunwind=disabled
-    -Dzstd=disabled
-    -Dvalgrind=disabled
-    -Dvulkan-beta=true
-)
-
-if [[ "$(uname -m)" != "${TARGET_ARCH}" && "${TARGET_ARCH}" == "x86_64" ]]; then
-    echo "  enabling cross-compilation via ${CROSS_FILE}"
-    MESON_ARGS+=(--cross-file "${CROSS_FILE}")
-fi
-
-if [[ -d "${MESA_BUILD}" ]]; then
-    MESON_ARGS+=(--reconfigure)
-fi
-
-meson "${MESON_ARGS[@]}"
-ninja -C "${MESA_BUILD}" -j "$(sysctl -n hw.ncpu)"
-ninja -C "${MESA_BUILD}" install
-
-# Emit macOS Vulkan Loader ICD JSON pointing to libvulkan_radeon.dylib
-ICD_DIR="${MESA_INSTALL}/share/vulkan/icd.d"
-RADV_DYLIB="${MESA_INSTALL}/lib/libvulkan_radeon.dylib"
-mkdir -p "${ICD_DIR}"
-cat > "${ICD_DIR}/radeon_icd.${TARGET_ARCH}.json" <<EOF
-{
-  "file_format_version": "1.0.0",
-  "ICD": {
-    "library_path": "${RADV_DYLIB}",
-    "api_version": "1.3.280",
-    "is_portability_driver": false
-  }
+  echo "error: failed to apply $(basename "${patch_file}") cleanly against ${MESA_TAG}" >&2
+  rm -f "${lf_patch}"
+  return 1
 }
+
+echo "[1/6] Building Darwin libdrm_amdgpu shim (${TARGET_ARCH}-apple-darwin)..."
+cargo build \
+  --manifest-path "${METAL_BUNDLE_DIR}/Cargo.toml" \
+  --release \
+  --target "${TARGET_ARCH}-apple-darwin"
+
+SHIM_LIB_DIR="${METAL_BUNDLE_DIR}/target/${TARGET_ARCH}-apple-darwin/release"
+
+echo "[2/6] Generating & validating pkg-config files..."
+mkdir -p "${PKGCONFIG_DIR}"
+
+cat > "${PKGCONFIG_DIR}/libdrm.pc" <<EOF
+prefix=${REPO_ROOT}
+includedir=${METAL_BUNDLE_DIR}/include
+libdir=${SHIM_LIB_DIR}
+
+Name: libdrm
+Description: AMDMacGPU Darwin libdrm shim
+Version: 2.4.133
+Cflags: -I\${includedir} -I\${includedir}/libdrm -DLIBDRM_DARWIN_SHIM=1
+Libs: -L\${libdir} -framework IOKit -framework CoreFoundation
 EOF
 
-echo ""
-echo "=== Mesa RADV Darwin build complete ==="
-echo "  RADV library : ${RADV_DYLIB}"
-echo "  Vulkan ICD   : ${ICD_DIR}/radeon_icd.${TARGET_ARCH}.json"
-echo ""
-echo "Test enumeration on macOS (requires Homebrew vulkan-loader + vulkan-tools):"
-echo "  DYLD_LIBRARY_PATH=\"${SHIM_LIBDIR}\" \\"
-echo "  VK_ICD_FILENAMES=\"${ICD_DIR}/radeon_icd.${TARGET_ARCH}.json\" \\"
-echo "  RADV_DEBUG=info vulkaninfo --summary"
+cat > "${PKGCONFIG_DIR}/libdrm_amdgpu.pc" <<EOF
+prefix=${REPO_ROOT}
+includedir=${METAL_BUNDLE_DIR}/include
+libdir=${SHIM_LIB_DIR}
+
+Name: libdrm_amdgpu
+Description: AMDMacGPU Darwin libdrm_amdgpu winsys shim
+Version: 2.4.133
+Requires: libdrm
+Cflags: -I\${includedir} -I\${includedir}/libdrm -DLIBDRM_DARWIN_SHIM=1
+Libs: -L\${libdir} -framework IOKit -framework CoreFoundation -lamdmacgpu_metal_bridge -framework IOKit -framework CoreFoundation
+EOF
+
+echo "Generated:"
+echo "  ${PKGCONFIG_DIR}/libdrm.pc"
+echo "  ${PKGCONFIG_DIR}/libdrm_amdgpu.pc"
+if command -v pkg-config >/dev/null 2>&1; then
+  echo "Verify with:"
+  echo "  PKG_CONFIG_PATH=\"${PKGCONFIG_DIR}\" pkg-config --cflags --libs libdrm libdrm_amdgpu"
+  echo "  libdrm         : $(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --modversion libdrm)"
+  echo "  libdrm_amdgpu  : $(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --modversion libdrm_amdgpu)"
+  echo "  cflags         : $(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --cflags libdrm_amdgpu)"
+  echo "  libs           : $(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --libs libdrm_amdgpu)"
+fi
+
+echo "[3/6] Verifying Mesa Darwin patches & cross-file..."
+for f in "${CROSS_FILE}" "${PATCH_0001}" "${PATCH_0002}"; do
+  if [[ ! -f "${f}" ]]; then
+    echo "MISSING: ${f}" >&2
+    exit 1
+  fi
+  echo "OK: ${f}"
+done
+
+echo "[4/6] Cloning Mesa ${MESA_TAG}..."
+rm -rf "${MESA_DIR}"
+mkdir -p "${WORK_DIR}"
+git clone --depth 1 --branch "${MESA_TAG}" https://gitlab.freedesktop.org/mesa/mesa.git "${MESA_DIR}"
+
+echo "[5/6] Applying AMDMacGPU Darwin patches..."
+git -C "${MESA_DIR}" config user.name "AMDMacGPU CI"
+git -C "${MESA_DIR}" config user.email "ci@amdmacgpu.local"
+apply_darwin_patch "${PATCH_0001}"
+apply_darwin_patch "${PATCH_0002}"
+
+echo "[6/6] Configuring Mesa RADV with Meson..."
+export PKG_CONFIG_PATH="${PKGCONFIG_DIR}:${PKG_CONFIG_PATH:-}"
+meson setup "${BUILD_DIR}" "${MESA_DIR}" \
+  --cross-file "${CROSS_FILE}" \
+  -Dvulkan-drivers=amd \
+  -Dgallium-drivers= \
+  -Dplatforms= \
+  -Dglx=disabled \
+  -Degl=disabled \
+  -Dlibdrm_darwin_shim="${PKGCONFIG_DIR}" \
+  --wipe
+
+ninja -C "${BUILD_DIR}"

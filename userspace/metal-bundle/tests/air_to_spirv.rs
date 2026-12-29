@@ -44,13 +44,19 @@ fn refuses_profile_missing_buffer_device_address() {
     )
     .expect("fixture must be valid JSON");
 
-    let features = value
-        .get_mut("capabilities")
-        .and_then(|caps| caps.get_mut("radv_vk13_core"))
-        .and_then(|block| block.get_mut("features"))
-        .and_then(|f| f.as_object_mut())
-        .expect("capabilities.radv_vk13_core.features object must exist");
-    features.remove("bufferDeviceAddress");
+    if let Some(v12) = value
+        .get_mut("profiles")
+        .and_then(|p| p.get_mut("AMDMacGPU_RADV_Vulkan13_Baseline"))
+        .and_then(|prof| prof.get_mut("capabilities"))
+        .and_then(|caps| caps.get_mut("features"))
+        .and_then(|f| f.get_mut("VkPhysicalDeviceVulkan12Features"))
+        .and_then(|s| s.as_object_mut())
+    {
+        v12.insert(
+            "bufferDeviceAddress".to_string(),
+            serde_json::Value::Bool(false),
+        );
+    }
 
     let mutated = serde_json::to_string(&value).expect("serialize mutated profile");
     let res = DeviceDescription::from_khronos_json(

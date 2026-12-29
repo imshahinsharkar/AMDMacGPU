@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::path::PathBuf;
-use metal2vulkan::DeviceDescription;
+use metal2vulkan::device::DeviceDescription;
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

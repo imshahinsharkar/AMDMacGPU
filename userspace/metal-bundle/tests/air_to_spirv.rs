@@ -45,10 +45,9 @@ fn refuses_profile_missing_buffer_device_address() {
     .expect("fixture must be valid JSON");
 
     if let Some(v12) = value
-        .get_mut("profiles")
-        .and_then(|p| p.get_mut("AMDMacGPU_RADV_Vulkan13_Baseline"))
-        .and_then(|prof| prof.get_mut("capabilities"))
-        .and_then(|caps| caps.get_mut("features"))
+        .get_mut("capabilities")
+        .and_then(|caps| caps.get_mut("radv_vk13_core"))
+        .and_then(|block| block.get_mut("features"))
         .and_then(|f| f.get_mut("VkPhysicalDeviceVulkan12Features"))
         .and_then(|s| s.as_object_mut())
     {

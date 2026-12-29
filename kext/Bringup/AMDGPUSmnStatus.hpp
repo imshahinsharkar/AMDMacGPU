@@ -19,6 +19,10 @@ static constexpr uint32_t kFamilyRdna3    = kAmddgpuFamilyNavi3;
 static constexpr uint32_t kFamilyNavi3    = kAmddgpuFamilyNavi3;
 static constexpr uint32_t kFamilyNavi4    = kAmddgpuFamilyNavi4;
 
+// Fallback NBIO base when IP discovery omits an explicit hwId == 3 entry
+static constexpr uint32_t kDefaultNbifBaseGfx9Apu = 0x00008000u;
+static constexpr uint32_t kDefaultNbifBaseStd     = 0x00000000u;
+
 // NBIO indirect PCI index/data dword offsets (relative to NBIF/NBIO base)
 static constexpr uint32_t kNbioPcieIndex2Std  = 0x0000000Eu;
 static constexpr uint32_t kNbioPcieData2Std   = 0x0000000Fu;
@@ -26,7 +30,7 @@ static constexpr uint32_t kNbioPcieIndex2V711 = 0x0000000Eu;
 static constexpr uint32_t kNbioPcieData2V711  = 0x0000000Fu;
 
 // SMN addresses for MP1 / SMU firmware telemetry
-static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03010024u;
+static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03B10028u;
 static constexpr uint32_t kSmnMp1FwFlagsAddrV11 = 0x03B10024u;
 static constexpr uint32_t kSmnMp1PubCtrlAddr    = 0x03B10B14u;
 
@@ -98,6 +102,10 @@ static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult
                 out->mp1Minor = b.minor;
             }
         }
+    }
+
+    if (!hasNbif) {
+        nbifBase = (family == kFamilyGfx9Apu) ? kDefaultNbifBaseGfx9Apu : kDefaultNbifBaseStd;
     }
 
     const bool isNbioV711    = (family == kFamilyRdna3 || family == kFamilyNavi4);

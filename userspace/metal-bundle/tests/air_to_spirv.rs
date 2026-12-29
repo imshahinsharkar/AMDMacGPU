@@ -62,6 +62,7 @@ fn refuses_profile_missing_buffer_device_address() {
         &mutated,
         Some("AMDMacGPU_RADV_Vulkan13_Baseline"),
     );
+    eprintln!("mutated profile parse result: {res:?}");
 
     if let Ok(desc) = res {
         assert!(

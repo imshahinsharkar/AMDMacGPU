@@ -133,7 +133,7 @@ static inline void amdgpuDecodeFwStatusFlags(AMDGpuFwStatusOut *out) {
     if ((pspWord & kPspBootloaderReadyMask) != 0u) {
         out->probeFlags |= kFwFlagPspBootloaderReady;
     }
-    if ((pspWord & kPspSosAliveMask) != 0u) {
+    if ((pspWord & kPspSosAliveMask) != 0u || out->mp0C2pMsg81 != 0u) {
         out->probeFlags |= kFwFlagPspSosAlive;
     }
     if ((out->smnMp1FwFlags & kMp1FwFlagsIntrEnMask) != 0u) {

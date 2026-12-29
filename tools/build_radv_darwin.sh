@@ -130,8 +130,7 @@ meson setup "${BUILD_DIR}" "${MESA_DIR}" \
   -Dgallium-drivers= \
   -Dplatforms= \
   -Dglx=disabled \
-  -Degl=disabled \
-  -Dlibdrm_darwin_shim="${PKGCONFIG_DIR}" \
+  -Degl=disabled \ \
   --wipe
 
 ninja -C "${BUILD_DIR}"

@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 Shahin Sharkar
-# SPDX-License-Identifier: MIT
-
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,8 +25,8 @@ apply_darwin_patch() {
   local patch_file="$1"
   local lf_patch="${WORK_DIR}/$(basename "${patch_file}").lf"
 
-  if [[ ! -f "${patch_file}" ]]; then
-    echo "error: missing patch file: ${patch_file}" >&2
+  if [[ ! -s "${patch_file}" ]]; then
+    echo "error: missing or empty patch file: ${patch_file}" >&2
     return 1
   fi
 
@@ -83,29 +80,17 @@ includedir=${METAL_BUNDLE_DIR}/include
 libdir=${SHIM_LIB_DIR}
 
 Name: libdrm_amdgpu
-Description: AMDMacGPU Darwin libdrm_amdgpu winsys shim
+Description: AMDMacGPU Darwin libdrm_amdgpu shim
 Version: 2.4.133
 Requires: libdrm
 Cflags: -I\${includedir} -I\${includedir}/libdrm -DLIBDRM_DARWIN_SHIM=1
-Libs: -L\${libdir} -framework IOKit -framework CoreFoundation -lamdmacgpu_metal_bridge -framework IOKit -framework CoreFoundation
+Libs: -L\${libdir} -lamdmacgpu_metal_bridge
 EOF
-
-echo "Generated:"
-echo "  ${PKGCONFIG_DIR}/libdrm.pc"
-echo "  ${PKGCONFIG_DIR}/libdrm_amdgpu.pc"
-if command -v pkg-config >/dev/null 2>&1; then
-  echo "Verify with:"
-  echo "  PKG_CONFIG_PATH=\"${PKGCONFIG_DIR}\" pkg-config --cflags --libs libdrm libdrm_amdgpu"
-  echo "  libdrm         : $(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --modversion libdrm)"
-  echo "  libdrm_amdgpu  : $(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --modversion libdrm_amdgpu)"
-  echo "  cflags         : $(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --cflags libdrm_amdgpu)"
-  echo "  libs           : $(PKG_CONFIG_PATH="${PKGCONFIG_DIR}" pkg-config --libs libdrm_amdgpu)"
-fi
 
 echo "[3/6] Verifying Mesa Darwin patches & cross-file..."
 for f in "${CROSS_FILE}" "${PATCH_0001}" "${PATCH_0002}"; do
-  if [[ ! -f "${f}" ]]; then
-    echo "MISSING: ${f}" >&2
+  if [[ ! -s "${f}" ]]; then
+    echo "MISSING or EMPTY: ${f}" >&2
     exit 1
   fi
   echo "OK: ${f}"
@@ -124,13 +109,16 @@ apply_darwin_patch "${PATCH_0002}"
 
 echo "[6/6] Configuring Mesa RADV with Meson..."
 export PKG_CONFIG_PATH="${PKGCONFIG_DIR}:${PKG_CONFIG_PATH:-}"
+CPPFLAGS="${CPPFLAGS:-} -DLIBDRM_DARWIN_SHIM=1" \
+CFLAGS="${CFLAGS:-} -DLIBDRM_DARWIN_SHIM=1" \
+CXXFLAGS="${CXXFLAGS:-} -DLIBDRM_DARWIN_SHIM=1" \
 meson setup "${BUILD_DIR}" "${MESA_DIR}" \
   --cross-file "${CROSS_FILE}" \
   -Dvulkan-drivers=amd \
   -Dgallium-drivers= \
   -Dplatforms= \
   -Dglx=disabled \
-  -Degl=disabled \ \
+  -Degl=disabled \
   --wipe
 
 ninja -C "${BUILD_DIR}"

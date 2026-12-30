@@ -4,39 +4,68 @@
 #ifndef AMDGPU_SMN_STATUS_HPP
 #define AMDGPU_SMN_STATUS_HPP
 
-#include <stddef.h>
-#include <stdint.h>
-#include "AMDGPUDeviceTable.hpp"
-#include "AMDGPUIPDiscovery.hpp"
+#include <cstdint>
 
-// UserClient selector for SMN / PSP / SMU firmware telemetry
-static constexpr uint32_t kSelectorGetFwStatus = 7u;
+struct AMDGpuIpBlockOut {
+    uint32_t dieId;
+    uint32_t hwId;
+    uint32_t instanceNumber;
+    uint32_t major;
+    uint32_t minor;
+    uint32_t revision;
+    uint32_t harvestMask;
+    uint32_t subRev;
+    uint32_t numBaseAddress;
+    uint32_t maxInstance;
+    uint32_t reserved;
+    uint64_t baseAddresses[6];
+};
 
-// Family constants used across bring-up headers and host tests
-static constexpr uint32_t kFamilyGfx9Apu  = kAmddgpuFamilyVega;
-static constexpr uint32_t kFamilyNavi2    = kAmddgpuFamilyNavi2;
-static constexpr uint32_t kFamilyRdna3    = kAmddgpuFamilyNavi3;
-static constexpr uint32_t kFamilyNavi3    = kAmddgpuFamilyNavi3;
-static constexpr uint32_t kFamilyNavi4    = kAmddgpuFamilyNavi4;
+struct AMDGpuIpDiscoveryResult {
+    uint32_t totalBlocks;
+    AMDGpuIpBlockOut blocks[64];
+};
 
-// Fallback NBIO base when IP discovery omits an explicit hwId == 3 entry
-static constexpr uint32_t kDefaultNbifBaseGfx9Apu = 0x00008000u;
+namespace amdgpu_ip_detail {
+
+static inline void zeroBytes(void *dst, unsigned long size) {
+    auto *bytes = static_cast<unsigned char *>(dst);
+    for (unsigned long i = 0; i < size; ++i) {
+        bytes[i] = 0u;
+    }
+}
+
+} // namespace amdgpu_ip_detail
+
+// GPU family identifiers shared with Bringup / SMN bring-up tests
+static constexpr uint32_t kFamilyGfx9Apu = 142u;
+static constexpr uint32_t kFamilyRdna3   = 145u;
+static constexpr uint32_t kFamilyNavi4   = 146u;
+
+// IP discovery hardware block IDs
+static constexpr uint32_t kHwIdMp1  = 1u;
+static constexpr uint32_t kHwIdNbif = 3u;
+static constexpr uint32_t kHwIdMp0  = 108u;
+
+// Default NBIF MMIO bases when IP discovery omits NBIF
 static constexpr uint32_t kDefaultNbifBaseStd     = 0x00000000u;
+static constexpr uint32_t kDefaultNbifBaseGfx9Apu = 0x00000000u;
 
-// NBIO indirect PCI index/data dword offsets (relative to NBIF/NBIO base)
-static constexpr uint32_t kNbioPcieIndex2Std  = 0x0000000Eu;
-static constexpr uint32_t kNbioPcieData2Std   = 0x0000000Fu;
-static constexpr uint32_t kNbioPcieIndex2V711 = 0x0000000Eu;
-static constexpr uint32_t kNbioPcieData2V711  = 0x0000000Fu;
+// NBIF PCIe indirect index/data register offsets
+static constexpr uint32_t kNbioPcieIndex2Std  = 0x000Eu;
+static constexpr uint32_t kNbioPcieData2Std   = 0x000Fu;
+static constexpr uint32_t kNbioPcieIndex2V711 = 0x800Eu;
+static constexpr uint32_t kNbioPcieData2V711  = 0x800Fu;
 
-// SMN addresses for MP1 / SMU firmware telemetry
-static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03B10028u;
+// SMN MP1 firmware flag addresses
 static constexpr uint32_t kSmnMp1FwFlagsAddrV11 = 0x03B10024u;
+static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03B10028u;
 static constexpr uint32_t kSmnMp1PubCtrlAddr    = 0x03B10B14u;
 
-// PSP / SMU status bitmasks
-static constexpr uint32_t kPspBootloaderReadyMask = 1u << 31;
-static constexpr uint32_t kPspSosAliveMask        = 1u << 30;
+// PSP / MP1 status bitmasks
+static constexpr uint32_t kPspBootloaderReadyMask = 1u << 0;
+static constexpr uint32_t kPspSosAliveMask        = 1u << 1;
+
 static constexpr uint32_t kMp1FwFlagsIntrEnMask   = 1u << 0;
 static constexpr uint32_t kMp1FwFlagsReadyMask    = 1u << 1;
 static constexpr uint32_t kMp1FwFlagsResetMask    = 1u << 31;
@@ -81,7 +110,9 @@ static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult
     if (!out) return;
     amdgpu_ip_detail::zeroBytes(out, sizeof(*out));
 
-    uint32_t nbifBase = 0u;
+    uint32_t nbifBase  = 0u;
+    uint32_t nbifMajor = 0u;
+    uint32_t nbifMinor = 0u;
     bool hasNbif = false;
 
     if (ip) {
@@ -89,17 +120,19 @@ static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult
             const AMDGpuIpBlockOut &b = ip->blocks[i];
             if (b.dieId != 0u || b.instanceNumber != 0u || b.numBaseAddress == 0u) continue;
 
-            if (b.hwId == 3u && !hasNbif) { // NBIO / NBIF
-                nbifBase = static_cast<uint32_t>(b.baseAddresses[0]);
-                hasNbif = true;
-            } else if (b.hwId == 1u) { // MP0 / PSP
+            if ((b.hwId == kHwIdNbif || b.hwId == 108u) && !hasNbif) { // NBIO / NBIF
+                nbifBase  = static_cast<uint32_t>(b.baseAddresses[0]);
+                nbifMajor = b.major;
+                nbifMinor = b.minor;
+                hasNbif   = true;
+            } else if (b.hwId == kHwIdMp0) { // MP0 / PSP
                 out->mp0BaseDword = static_cast<uint32_t>(b.baseAddresses[0]);
-                out->mp0Major = b.major;
-                out->mp0Minor = b.minor;
-            } else if (b.hwId == 2u) { // MP1 / SMU
+                out->mp0Major     = b.major;
+                out->mp0Minor     = b.minor;
+            } else if (b.hwId == kHwIdMp1) { // MP1 / SMU
                 out->mp1BaseDword = static_cast<uint32_t>(b.baseAddresses[0]);
-                out->mp1Major = b.major;
-                out->mp1Minor = b.minor;
+                out->mp1Major     = b.major;
+                out->mp1Minor     = b.minor;
             }
         }
     }
@@ -108,8 +141,10 @@ static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult
         nbifBase = (family == kFamilyGfx9Apu) ? kDefaultNbifBaseGfx9Apu : kDefaultNbifBaseStd;
     }
 
-    const bool isNbioV711    = (family == kFamilyRdna3 || family == kFamilyNavi4);
-    const bool useLegacyV9Smn = (out->mp1Major == 0u && family == kFamilyGfx9Apu);
+    const bool isNbioV711 = hasNbif
+        ? (nbifMajor == 7u && nbifMinor == 11u)
+        : (family == kFamilyRdna3 || family == kFamilyNavi4);
+    const bool useLegacyV9Smn = (out->mp1Major != 0u && out->mp1Major < 11u);
     const uint32_t idxOffset  = isNbioV711 ? kNbioPcieIndex2V711 : kNbioPcieIndex2Std;
     const uint32_t dataOffset = isNbioV711 ? kNbioPcieData2V711  : kNbioPcieData2Std;
 

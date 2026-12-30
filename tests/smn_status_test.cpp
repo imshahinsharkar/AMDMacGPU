@@ -10,9 +10,9 @@ int main() {
     {
         AMDGpuIpDiscoveryResult ip {};
         ip.totalBlocks = 3;
-        ip.blocks[0] = { 0, 108, 0, 4,  3, 0, 0, 0, 0, 1, 0, { 0x00000000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } }; // NBIF
-        ip.blocks[1] = { 0, 255, 0, 13, 0, 0, 0, 0, 0, 1, 0, { 0x00016000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } }; // MP0
-        ip.blocks[2] = { 0, 1,   0, 13, 0, 0, 0, 0, 0, 1, 0, { 0x00016000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } }; // MP1
+        ip.blocks[0] = { 0, kHwIdNbif, 0, 4,  3, 0, 0, 0, 0, 1, 0, { 0x00000000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
+        ip.blocks[1] = { 0, kHwIdMp0,  0, 13, 0, 0, 0, 0, 0, 1, 0, { 0x00016000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
+        ip.blocks[2] = { 0, kHwIdMp1,  0, 13, 0, 0, 0, 0, 0, 1, 0, { 0x00016000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
 
         AMDGpuFwStatusOut fw {};
         amdgpuInitFwStatusLayout(&ip, kFamilyRdna3, 3, &fw);
@@ -43,8 +43,8 @@ int main() {
     {
         AMDGpuIpDiscoveryResult ip {};
         ip.totalBlocks = 2;
-        ip.blocks[0] = { 0, 108, 0, 7, 11, 0, 0, 0, 0, 1, 0, { 0x00000000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
-        ip.blocks[1] = { 0, 1,   0, 9, 0,  0, 0, 0, 0, 1, 0, { 0x00016000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
+        ip.blocks[0] = { 0, kHwIdNbif, 0, 7, 11, 0, 0, 0, 0, 1, 0, { 0x00000000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
+        ip.blocks[1] = { 0, kHwIdMp1,  0, 9, 0,  0, 0, 0, 0, 1, 0, { 0x00016000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
 
         AMDGpuFwStatusOut fw {};
         amdgpuInitFwStatusLayout(&ip, kFamilyGfx9Apu, 3, &fw);

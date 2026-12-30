@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/opt/local/bin:/opt/local/sbin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MESA_TAG="${MESA_TAG:-mesa-26.2.4}"
+MESA_REPO_URL="${MESA_REPO_URL:-https://gitlab.freedesktop.org/mesa/mesa.git}"
 TARGET_ARCH="${TARGET_ARCH:-x86_64}"
 HOST_ARCH="$(uname -m)"
 WORK_DIR="${WORK_DIR:-${REPO_ROOT}/build/mesa-radv}"
@@ -18,6 +21,7 @@ PATCH_0002="${PATCH_DIR}/0002-radv-darwin-winsys-shim.patch"
 
 echo "=== AMDMacGPU Milestone 5B: Mesa RADV Darwin Builder ==="
 echo "MESA_TAG    : ${MESA_TAG}"
+echo "MESA_REPO   : ${MESA_REPO_URL}"
 echo "TARGET_ARCH : ${TARGET_ARCH} (host=${HOST_ARCH})"
 echo "WORK_DIR    : ${WORK_DIR}"
 
@@ -96,10 +100,10 @@ for f in "${CROSS_FILE}" "${PATCH_0001}" "${PATCH_0002}"; do
   echo "OK: ${f}"
 done
 
-echo "[4/6] Cloning Mesa ${MESA_TAG}..."
+echo "[4/6] Cloning upstream Mesa ${MESA_TAG}..."
 rm -rf "${MESA_DIR}"
 mkdir -p "${WORK_DIR}"
-git clone --depth 1 --branch "${MESA_TAG}" https://gitlab.freedesktop.org/mesa/mesa.git "${MESA_DIR}"
+git clone --depth 1 --branch "${MESA_TAG}" "${MESA_REPO_URL}" "${MESA_DIR}"
 
 echo "[5/6] Applying AMDMacGPU Darwin patches..."
 git -C "${MESA_DIR}" config user.name "AMDMacGPU CI"

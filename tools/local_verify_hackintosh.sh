@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/opt/local/bin:/opt/local/sbin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOCAL_TEST_DIR="${REPO_ROOT}/build/local-tests"
 RADV_WORK_DIR="${WORK_DIR:-${HOME}/.cache/amdmacgpu-radv}"

@@ -135,7 +135,8 @@ uint32_t AMDGPUBringup::readMmio32(uint32_t dwordReg) const {
 void AMDGPUBringup::writeMmio32(uint32_t dwordReg, uint32_t value) const {
     if (!fMmioBase || !fMmioMap) return;
     const uint64_t byteOffset = static_cast<uint64_t>(dwordReg) * 4ULL;
-    if (byteOffset + 4 > fMmioMap->getLength()) return;
+    const uint64_t mmioLen    = fMmioMap->getLength();
+    if (mmioLen < 4ULL || byteOffset > mmioLen - 4ULL) return;
     fMmioBase[dwordReg] = value;
 }
 
@@ -146,7 +147,7 @@ uint32_t AMDGPUBringup::readSmn32(uint32_t smnByteAddr) const {
     const uint64_t idxByte  = static_cast<uint64_t>(fFwStatus.pcieIndex2Reg) * 4ULL;
     const uint64_t dataByte = static_cast<uint64_t>(fFwStatus.pcieData2Reg) * 4ULL;
     const uint64_t mmioLen  = fMmioMap->getLength();
-    if (idxByte + 4 > mmioLen || dataByte + 4 > mmioLen) {
+    if (mmioLen < 4ULL || idxByte > mmioLen - 4ULL || dataByte > mmioLen - 4ULL) {
         return 0xFFFFFFFFu;
     }
 
@@ -160,7 +161,8 @@ uint32_t AMDGPUBringup::readSmn32(uint32_t smnByteAddr) const {
 bool AMDGPUBringup::ringDoorbell64(uint32_t doorbellDwordOffset, uint64_t value) const {
     if (!fDoorbellBase || !fDoorbellMap) return false;
     const uint64_t byteOffset = static_cast<uint64_t>(doorbellDwordOffset) * 4ULL;
-    if ((byteOffset & 7ULL) != 0ULL || byteOffset + 8ULL > fDoorbellMap->getLength()) {
+    const uint64_t dbLen      = fDoorbellMap->getLength();
+    if ((byteOffset & 7ULL) != 0ULL || dbLen < 8ULL || byteOffset > dbLen - 8ULL) {
         return false;
     }
 

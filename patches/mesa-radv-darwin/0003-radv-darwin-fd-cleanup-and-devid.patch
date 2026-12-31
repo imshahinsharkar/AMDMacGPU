@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shahin Sharkar <dev@shahins.eu.cc>
+Date: Thu, 31 Dec 2026 16:00:00 +0300
+Subject: [PATCH 3/4] amd/radv: guard major/minor macros and close fd via shim on Darwin
+
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -2475,15 +2475,27 @@
++#if defined(__APPLE__) && !defined(major)
++#define major(d) ((int)(((uint32_t)(d) >> 24) & 0xff))
++#endif
++#if defined(__APPLE__) && !defined(minor)
++#define minor(d) ((int)((d) & 0xffffff))
++#endif
++
+    if (pdev->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+       p->drmHasPrimary = true;
+       p->drmPrimaryMajor = (int64_t)major(pdev->primary_devid);
+       p->drmPrimaryMinor = (int64_t)minor(pdev->primary_devid);
+    } else {
+       p->drmHasPrimary = false;
+    }
+    if (pdev->available_nodes & (1 << DRM_NODE_RENDER)) {
+       p->drmHasRender = true;
+       p->drmRenderMajor = (int64_t)major(pdev->render_devid);
+       p->drmRenderMinor = (int64_t)minor(pdev->render_devid);
+    } else {
+       p->drmHasRender = false;
+    }
+@@ -2540,7 +2552,11 @@
+ fail_fd:
+-   close(fd);
++#if defined(__APPLE__)
++   os_drm_close(fd);
++#else
++   close(fd);
++#endif
+    return result;
+ }

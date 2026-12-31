@@ -169,6 +169,7 @@ struct AMDGpuRingStatsOut {
 };
 
 static constexpr AMDGpuDeviceEntry kKnownDevices[] = {
+    { 0x1002u, 0x15e7u, kAmddgpuFamilyVega,  1u, 9u,  0u, "Barcelo" },
     { 0x1002u, 0x1636u, kAmddgpuFamilyVega,  1u, 9u,  0u, "Renoir" },
     { 0x1002u, 0x164Cu, kAmddgpuFamilyVega,  1u, 9u,  0u, "Cezanne" },
     { 0x1002u, 0x1681u, kAmddgpuFamilyNavi2, 1u, 10u, 3u, "Rembrandt" },

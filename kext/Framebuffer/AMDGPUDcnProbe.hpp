@@ -217,7 +217,7 @@ static inline bool decodeEdidDtd(const uint8_t *dtd,
                                  bool isPreferred,
                                  AMDGpuDisplayMode *out) {
     if (!dtd || !out) return false;
-    const uint16_t pixClk10k = static_cast<uint16_t>(dtd[0]) | (static_cast<uint16_t>(dtd[1]) << 8);
+    const uint16_t pixClk10k = static_cast<uint16_t>(static_cast<uint16_t>(dtd[0]) | (static_cast<uint16_t>(dtd[1]) << 8));
     if (pixClk10k == 0u) return false; // Display descriptor block, not a timing descriptor
 
     const uint32_t hActive     = static_cast<uint32_t>(dtd[2]) | ((static_cast<uint32_t>(dtd[4]) & 0xF0u) << 4);
@@ -444,13 +444,13 @@ static inline bool amdgpuParseEdidBlock0(const uint8_t *edid, size_t len, AMDGpu
     }
     if (!amdgpuValidateEdidChecksum(edid)) return false;
 
-    const uint16_t mfg = (static_cast<uint16_t>(edid[8]) << 8) | static_cast<uint16_t>(edid[9]);
+    const uint16_t mfg = static_cast<uint16_t>((static_cast<uint16_t>(edid[8]) << 8) | static_cast<uint16_t>(edid[9]));
     out->manufacturer[0] = static_cast<char>('@' + ((mfg >> 10) & 0x1Fu));
     out->manufacturer[1] = static_cast<char>('@' + ((mfg >> 5) & 0x1Fu));
     out->manufacturer[2] = static_cast<char>('@' + (mfg & 0x1Fu));
     out->manufacturer[3] = '\0';
 
-    out->productCode    = static_cast<uint16_t>(edid[10]) | (static_cast<uint16_t>(edid[11]) << 8);
+    out->productCode    = static_cast<uint16_t>(static_cast<uint16_t>(edid[10]) | (static_cast<uint16_t>(edid[11]) << 8));
     out->edidVersion    = edid[18];
     out->edidRevision   = edid[19];
     out->extensionCount = edid[126];

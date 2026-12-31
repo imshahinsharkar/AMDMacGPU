@@ -8,8 +8,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #else
-#include <cstdint>
-#include <cstddef>
+#include <stdint.h>
+#include <stddef.h>
 #endif
 
 #include "AMDGPUDeviceTable.hpp"

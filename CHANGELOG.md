@@ -1,5 +1,10 @@
 # Changelog
 
+## Kernel build fixes (macOS SDK)
+- Kext headers now include `<stdint.h>` / `<stddef.h>` instead of `<cstdint>` / `<cstddef>`, which the kernel SDK (`-nostdinc`) does not provide. This was the fatal error in `AMDGPUBringup.cpp`.
+- 16-bit byte-assembly expressions cast the whole combined value, removing `-Wimplicit-int-conversion` warnings in `AMDGPUIPDiscovery.hpp` and `AMDGPUDcnProbe.hpp`.
+- `-fapple-kext` moved from the shared C/C++ flags to the C++ flags only, removing the `kmod_info.c` warning.
+
 ## Review pass (2026-12-31)
 
 ### Fixed: builds and tests

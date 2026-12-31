@@ -11,11 +11,11 @@ CC        := xcrun clang
 CXX       := xcrun clang++
 
 COMMON_FLAGS := -arch x86_64 -mmacosx-version-min=11.0 \
-                -mkernel -fapple-kext -fno-builtin -fno-common -O2 -g \
+                -mkernel -fno-builtin -fno-common -O2 -g \
                 -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
                 -nostdinc -I$(SDK)/Headers -I$(SDK)/Headers/bsd
 
-CXXFLAGS := $(COMMON_FLAGS) -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra
+CXXFLAGS := $(COMMON_FLAGS) -fapple-kext -std=c++17 -fno-rtti -fno-exceptions -Wall -Wextra
 CFLAGS   := $(COMMON_FLAGS) -std=c11 -Wall -Wextra
 LDFLAGS  := -arch x86_64 -mmacosx-version-min=11.0 -mkernel -nostdlib \
             -Xlinker -kext -L$(SDK)/Library/x86_64 \

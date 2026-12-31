@@ -4,7 +4,7 @@
 #ifndef AMDGPU_SMN_STATUS_HPP
 #define AMDGPU_SMN_STATUS_HPP
 
-#include <cstdint>
+#include <stdint.h>
 #include "AMDGPUDeviceTable.hpp"
 #include "AMDGPUIPDiscovery.hpp"
 

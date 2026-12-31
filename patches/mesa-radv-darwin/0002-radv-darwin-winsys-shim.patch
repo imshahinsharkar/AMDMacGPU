@@ -6,10 +6,14 @@ Subject: [PATCH 2/4] amd/radv: route DRM open/ioctl through Darwin libdrm shim
 diff --git a/src/util/os_drm.h b/src/util/os_drm.h
 --- a/src/util/os_drm.h
 +++ b/src/util/os_drm.h
-@@ -18,11 +18,38 @@
+@@ -18,9 +18,38 @@
+ #include <errno.h>
  #include <xf86drm.h>
  
 +#if defined(__APPLE__)
++#include <fcntl.h>
++#include <unistd.h>
++
 +static inline int
 +os_drm_open(const char *path, int flags)
 +{
@@ -39,22 +43,28 @@ diff --git a/src/util/os_drm.h b/src/util/os_drm.h
 +   return drmIoctl(fd, request, arg);
 +#else
     int ret;
+ 
     do {
-       ret = ioctl(fd, request, arg);
+@@ -28,6 +57,7 @@ drm_ioctl(int fd, uint32_t request, void *arg)
     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+ 
     return ret ? -errno : 0;
 +#endif
  }
+ 
+ static inline int
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -2320,5 +2320,5 @@
-    const char *path = drm_device->nodes[DRM_NODE_RENDER];
+@@ -2529,7 +2529,7 @@
+    enum radv_drm_device_type drm_device_type;
+    drmVersionPtr version;
+ 
 -   fd = open(path, O_RDWR | O_CLOEXEC);
 +   fd = os_drm_open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0)
-       return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
-                        "Could not open device %s: %m", path);
+    if (fd < 0) {
+       return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "Could not open device %s: %m", path);
+    }
 @@ -2340,4 +2340,4 @@
  fail_fd:
 -   close(fd);

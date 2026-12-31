@@ -1,5 +1,12 @@
 # Changelog
 
+## libdrm shim: real headers, single struct source
+- `xf86drm.h`, `xf86drmMode.h`, `libdrm/amdgpu.h` are the real libdrm 2.4.133 headers. The hand-written shim declarations (including the `static inline` syncobj stubs) are removed; they conflicted with the real `extern` prototypes.
+- `drm.h`, `drm_mode.h`, `libdrm/amdgpu_drm.h` forward to Mesa's `drm-uapi/` copies. `amdgpu_darwin_drm.h` is removed, so `drm_amdgpu_*` structs have a single definition (fixes the redefinition errors).
+- Darwin-only declarations (`drmDarwinOpenRenderNode`, `drmDarwinCloseRenderNode`, `AMDGPU_DARWIN_*`) are kept in a marked block at the end of `xf86drm.h`.
+- Verified on Linux: real headers + UAPI compile together with `-Werror`; the syncobj call shapes type-check against the real prototypes.
+- NOT yet done: the Rust shim must export 23 symbols these headers declare that it does not export (see README/CHANGELOG list). Until then the link step fails.
+
 ## libdrm shim: syncobj and capability stubs
 - `xf86drm.h` declares `drmGetCap`, `DRM_CAP_SYNCOBJ(_TIMELINE)` (0x13/0x14, verified against upstream `drm.h`), and the `drmSyncobj*` family with libdrm signatures. They are `static inline` and return `-ENOTSUP`, because Darwin has no DRM syncobj support. `drmGetCap` reports 0.
 - Fixes the `u_sync_provider.c` compile failure in Mesa's ninja build. Call shapes were type-checked against the header with `-Werror`.

@@ -1,13 +1,8 @@
 /*
- * Copyright (c) 2026 Shahin Sharkar
- * SPDX-License-Identifier: MIT
- *
- * Forwarding header for Mesa RADV's `#include <libdrm/amdgpu_drm.h>`.
+ * Forwarder for Mesa's `#include <libdrm/amdgpu_drm.h>`. The struct definitions
+ * come only from Mesa's drm-uapi copy, so there is a single definition.
  */
-
-#ifndef LIBDRM_AMDGPU_DRM_H
-#define LIBDRM_AMDGPU_DRM_H
-
-#include "../amdgpu_darwin_drm.h"
-
-#endif /* LIBDRM_AMDGPU_DRM_H */
+#ifndef AMDMACGPU_FWD_LIBDRM_AMDGPU_DRM_H
+#define AMDMACGPU_FWD_LIBDRM_AMDGPU_DRM_H
+#include <drm-uapi/amdgpu_drm.h>
+#endif

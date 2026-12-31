@@ -81,6 +81,8 @@ private:
     AMDGpuInfoOut fInfo {};
     AMDGpuIpDiscoveryResult fIpDiscovery {};
     AMDGpuFwStatusOut fFwStatus {};
+    uint64_t fBar2Phys = 0ULL;
+    uint64_t fBar2Size = 0ULL;
 
     // Milestone 2: VRAM + GART BO allocator state
     bool                      fAllocatorReady    = false;
@@ -102,8 +104,50 @@ private:
     AMDGpuPm4Ring             fGfxRing;
 
     const AMDGpuDeviceEntry *lookupDevice(uint16_t devId) const;
+    void     recordBarGeometry();
+    uint32_t readSmn32(uint32_t smnByteAddr) const;
+    bool     ringDoorbell64(uint32_t doorbellDwordOffset, uint64_t value) const;
+    bool     readVramIndirect(uint64_t vramByteOffset, uint8_t *dst, size_t byteLen) const;
+    bool     readIpDiscoveryBlob(uint64_t vramRelOffset, uint8_t *dst, size_t byteLen, uint8_t *methodOut);
+    void     probeStage1Mmio();
+    void     probeStage2IpDiscovery();
+    void     probeStage3FwStatus();
+    void     initStage4Allocator();
+    bool     allocKernelGartBuf(uint64_t sizeBytes, AMDGpuKernelGartBuf *out);
+    void     freeKernelGartBuf(AMDGpuKernelGartBuf *buf);
+    void     initStage5Ring();
+    void     teardownRing();
+    void     releaseSlotLocked(AMDGpuBoSlot &slot);
+    void     teardownAllocator();
+    void     publishTelemetry();
     uint32_t readMmio32(uint32_t dwordReg) const;
     void     writeMmio32(uint32_t dwordReg, uint32_t value) const;
+};
+
+// IOUserClient bridge: userspace (Mesa RADV / amdgpu-probe) reaches the driver through this class.
+class AMDGPUBringupUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(AMDGPUBringupUserClient)
+
+public:
+    bool       initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override;
+    bool       start(IOService *provider) override;
+    IOReturn   clientClose() override;
+    IOReturn   clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+    IOReturn   externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
+                              IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
+
+private:
+    static IOReturn sGetGpuInfo(OSObject *target, void *, IOExternalMethodArguments *args);
+    static IOReturn sAllocBo(OSObject *target, void *, IOExternalMethodArguments *args);
+    static IOReturn sSubmitCs(OSObject *target, void *, IOExternalMethodArguments *args);
+    static IOReturn sGetIpBlocks(OSObject *target, void *, IOExternalMethodArguments *args);
+    static IOReturn sGetFwStatus(OSObject *target, void *, IOExternalMethodArguments *args);
+    static IOReturn sFreeBo(OSObject *target, void *, IOExternalMethodArguments *args);
+    static IOReturn sGetMemStats(OSObject *target, void *, IOExternalMethodArguments *args);
+    static IOReturn sWaitFence(OSObject *target, void *, IOExternalMethodArguments *args);
+    static IOReturn sGetRingStats(OSObject *target, void *, IOExternalMethodArguments *args);
+
+    AMDGPUBringup *fProvider = nullptr;
 };
 
 #endif // AMDGPU_BRINGUP_HPP

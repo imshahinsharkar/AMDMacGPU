@@ -46,6 +46,18 @@ static constexpr uint32_t kFwFlagPspSosAlive        = 1u << 1;
 static constexpr uint32_t kFwFlagSmuFwInterruptsEn  = 1u << 2;
 static constexpr uint32_t kFwFlagSmuResponseReady   = 1u << 3;
 static constexpr uint32_t kFwFlagSmuInReset         = 1u << 4;
+static constexpr uint32_t kFwFlagProbed              = 1u << 5;  // stage 3 ran
+static constexpr uint32_t kFwFlagMmioAvailable       = 1u << 6;  // BAR5 MMIO was mapped
+static constexpr uint32_t kFwFlagSmnSkippedApu       = 1u << 7;  // APU SMN read skipped (boot-arg off)
+static constexpr uint32_t kFwFlagSmnAttempted        = 1u << 8;  // SMN reads were attempted
+
+// MP C2PMSG dword offsets from upstream amdgpu asic_reg/mp (mp_11_0_offset.h and
+// mp_12_0_0_offset.h, identical for these registers). Verified for those MP versions only.
+static constexpr uint32_t kMp0C2pMsg33Offset = 0x0061u;
+static constexpr uint32_t kMp0C2pMsg35Offset = 0x0063u;
+static constexpr uint32_t kMp0C2pMsg81Offset = 0x0091u;
+static constexpr uint32_t kMp1C2pMsg82Offset = 0x0292u;
+static constexpr uint32_t kMp1C2pMsg90Offset = 0x029au;
 
 struct AMDGpuFwStatusOut {
     uint32_t probeFlags;
@@ -71,8 +83,9 @@ struct AMDGpuFwStatusOut {
     uint32_t smuRespReg;
     uint32_t smuStatusCode;
     uint32_t smuArg0;
-    uint32_t reserved;
+    uint32_t mp1C2pMsg82;  // was reserved; same size keeps the ABI
 };
+static_assert(sizeof(AMDGpuFwStatusOut) == 96, "AMDGpuFwStatusOut ABI size mismatch");
 
 static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult *ip,
                                                   AMDGpuFamily family,

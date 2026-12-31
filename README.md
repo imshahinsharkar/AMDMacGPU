@@ -409,9 +409,9 @@ Compile-time locked via `static_assert` in [`AMDGPUDeviceTable.hpp`](kext/Bringu
 | `1` | `kSelectorAllocBo` | `AMDGpuAllocBoIn` (16 B) | `AMDGpuAllocBoOut` (40 B) | Client-owned GART or safe-VRAM BO (`IOConnectMapMemory64` mappable) |
 | `2` | `kSelectorSubmitCs` | `AMDGpuSubmitCsIn` (24 B) | `AMDGpuSubmitCsOut` (32 B) | Emits `INDIRECT_BUFFER`/`NOP` + `WRITE_DATA`/`RELEASE_MEM` on GFX0 |
 | `3` | `kSelectorGetIpBlocks` | `AMDGpuIpBlocksIn` (8 B) | `AMDGpuIpBlocksOut` (3104 B) | Paginated IP Discovery (48 blocks/call, `< 4096 B` IOKit inline cap) |
-| `4` | `kSelectorGetFwStatus` | — | `AMDGpuFwStatusOut` (72 B) | NBIF/MP0/MP1 bases, raw C2PMSG/SMN reads & decoded flags |
+| `4` | `kSelectorGetFwStatus` | — | `AMDGpuFwStatusOut` (96 B) | NBIF/MP0/MP1 bases, raw C2PMSG/SMN reads & decoded flags |
 | `5` | `kSelectorFreeBo` | `AMDGpuFreeBoIn` (8 B) | — | Frees client-owned BO & clears shadow GART PTEs |
-| `6` | `kSelectorGetMemStats` | — | `AMDGpuMemStatsOut` (72 B) | Safe VRAM arena, GART aperture, active BO & PTE counts |
+| `6` | `kSelectorGetMemStats` | — | `AMDGpuMemStatsOut` (80 B) | Safe VRAM arena, GART aperture, active BO & PTE counts |
 | `7` | `kSelectorWaitFence` | `AMDGpuWaitFenceIn` (16 B) | `AMDGpuWaitFenceOut` (24 B) | Polls WB 64-bit fence slot up to `timeoutMs` (capped at 5000 ms) |
 | `8` | `kSelectorGetRingStats` | — | `AMDGpuRingStatsOut` (80 B) | Ring mode, GPU/phys addresses, `wptr`/`rptr`, fences |
 

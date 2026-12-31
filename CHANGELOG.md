@@ -1,5 +1,14 @@
 # Changelog
 
+## Bring-up compile fixes (IOKit)
+- `AMDGPUBringup.hpp` now declares every method `AMDGPUBringup.cpp` defines (16 were missing).
+- Declared `AMDGPUBringupUserClient`, which the `.cpp` implements but never declared.
+- `vramSizeMB` renamed to the ABI field `vramSizeMb`; BAR2 geometry moved to private members so the 72-byte `AMDGpuInfoOut` ABI is unchanged.
+- Added missing constants: IP discovery TMR offset (64 KiB), GART aperture (base 0 = after VRAM, size 128 MiB), probe flags (bits 5-8), and the MP C2PMSG offsets (verified against upstream `mp_11_0_offset.h` and `mp_12_0_0_offset.h`).
+- `AMDGpuFwStatusOut`: `reserved` became `mp1C2pMsg82` (same size); pinned at 96 bytes with `static_assert`.
+- Corrected README sizes: `AMDGpuFwStatusOut` is 96 B and `AMDGpuMemStatsOut` is 80 B.
+- `AMDGPUBringup.cpp` compiles with zero errors against IOKit stand-ins; not yet built against MacKernelSDK.
+
 ## Kernel build fixes (macOS SDK)
 - Kext headers now include `<stdint.h>` / `<stddef.h>` instead of `<cstdint>` / `<cstddef>`, which the kernel SDK (`-nostdinc`) does not provide. This was the fatal error in `AMDGPUBringup.cpp`.
 - 16-bit byte-assembly expressions cast the whole combined value, removing `-Wimplicit-int-conversion` warnings in `AMDGPUIPDiscovery.hpp` and `AMDGPUDcnProbe.hpp`.

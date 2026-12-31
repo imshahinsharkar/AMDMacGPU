@@ -10,6 +10,13 @@
 #define super IOService
 OSDefineMetaClassAndStructors(AMDGPUBringup, IOService)
 
+// Discovery reads the top 64 KiB of VRAM (README: stage 2).
+static constexpr uint64_t kIpDiscoveryTmrOffset     = 64ULL * 1024ULL;
+// Shadow GART: 128 MiB aperture = 256 KiB of 8-byte PTEs (README: stage 4 / M2).
+// Base 0 means the aperture is placed after VRAM, aligned to 256 MiB (see initStage4Allocator).
+static constexpr uint64_t kGartDefaultApertureBase  = 0ULL;
+static constexpr uint64_t kGartDefaultApertureSize  = 128ULL * 1024ULL * 1024ULL;
+
 bool AMDGPUBringup::init(OSDictionary *dict) {
     if (!super::init(dict)) return false;
     bzero(&fInfo, sizeof(fInfo));
@@ -66,7 +73,7 @@ bool AMDGPUBringup::start(IOService *provider) {
     fInfo.revisionId  = fPciDev->configRead8(kIOPCIConfigRevisionID);
     fInfo.activeStage = static_cast<uint16_t>(fStage);
 
-    const auto *entry = lookupDevice(fInfo.deviceId);
+    const auto *entry = lookupDevice(static_cast<uint16_t>(fInfo.deviceId));
     fInfo.family = entry ? entry->family : kFamilyUnknown;
     fInfo.isApu  = entry ? (entry->isApu ? 1 : 0) : 0;
 
@@ -102,7 +109,7 @@ bool AMDGPUBringup::start(IOService *provider) {
     registerService();
 
     IOLog("AMDGPUBringup: dev=0x%04x rev=0x%02x stage=%u vram=%uMB ipBlocks=%u alloc=%u ringFlags=0x%x\n",
-          fInfo.deviceId, fInfo.revisionId, fStage, fInfo.vramSizeMB,
+          fInfo.deviceId, fInfo.revisionId, fStage, fInfo.vramSizeMb,
           fIpDiscovery.totalBlocks, fAllocatorReady ? 1u : 0u, fRingFlags);
     return true;
 }
@@ -117,7 +124,7 @@ void AMDGPUBringup::recordBarGeometry() {
     };
 
     inspectBar(kIOPCIConfigBaseAddress0, fInfo.bar0Phys, fInfo.bar0Size);
-    inspectBar(kIOPCIConfigBaseAddress2, fInfo.bar2Phys, fInfo.bar2Size);
+    inspectBar(kIOPCIConfigBaseAddress2, fBar2Phys, fBar2Size);
     inspectBar(kIOPCIConfigBaseAddress5, fInfo.bar5Phys, fInfo.bar5Size);
 }
 
@@ -248,17 +255,17 @@ void AMDGPUBringup::probeStage1Mmio() {
     fMmioBase = reinterpret_cast<volatile uint32_t *>(fMmioMap->getVirtualAddress());
     uint32_t memsizeMB = readMmio32(kMmRccConfigMemsize);
     if (memsizeMB != 0xFFFFFFFFu && memsizeMB > 0 && memsizeMB <= 65536) {
-        fInfo.vramSizeMB = memsizeMB;
+        fInfo.vramSizeMb = memsizeMB;
     }
 }
 
 void AMDGPUBringup::probeStage2IpDiscovery() {
-    if (fInfo.vramSizeMB == 0) {
+    if (fInfo.vramSizeMb == 0) {
         setProperty("Stage2Error", "VRAMSizeMB is 0; cannot locate top-of-VRAM IP Discovery TMR");
         return;
     }
 
-    const uint64_t vramBytes = static_cast<uint64_t>(fInfo.vramSizeMB) * 1024ULL * 1024ULL;
+    const uint64_t vramBytes = static_cast<uint64_t>(fInfo.vramSizeMb) * 1024ULL * 1024ULL;
     if (vramBytes < kIpDiscoveryTmrOffset) {
         setProperty("Stage2Error", "VRAM smaller than 64 KiB TMR offset");
         return;
@@ -330,7 +337,7 @@ void AMDGPUBringup::probeStage3FwStatus() {
 void AMDGPUBringup::initStage4Allocator() {
     IOLockLock(fBoLock);
 
-    const uint64_t totalVramBytes = static_cast<uint64_t>(fInfo.vramSizeMB) * 1024ULL * 1024ULL;
+    const uint64_t totalVramBytes = static_cast<uint64_t>(fInfo.vramSizeMb) * 1024ULL * 1024ULL;
     uint64_t vramStart = 0ULL;
     uint64_t vramSize  = 0ULL;
     amdgpuComputeSafeVramArena(totalVramBytes, &vramStart, &vramSize);
@@ -1024,16 +1031,16 @@ IOReturn AMDGPUBringup::waitFenceForClient(const AMDGpuWaitFenceIn *in,
 }
 
 void AMDGPUBringup::publishTelemetry() {
-    const auto *entry = lookupDevice(fInfo.deviceId);
-    setProperty("GPUCodename", entry ? entry->codename : "Unknown AMD GPU");
+    const auto *entry = lookupDevice(static_cast<uint16_t>(fInfo.deviceId));
+    setProperty("GPUCodename", entry ? entry->name : "Unknown AMD GPU");
     setProperty("PCIDeviceID", static_cast<uint64_t>(fInfo.deviceId), 32);
     setProperty("PCIRevisionID", static_cast<uint64_t>(fInfo.revisionId), 32);
     setProperty("ActiveStage", static_cast<uint64_t>(fInfo.activeStage), 32);
-    setProperty("VRAMSizeMB", static_cast<uint64_t>(fInfo.vramSizeMB), 32);
+    setProperty("VRAMSizeMB", static_cast<uint64_t>(fInfo.vramSizeMb), 32);
     setProperty("BAR0Phys", fInfo.bar0Phys, 64);
     setProperty("BAR0Size", fInfo.bar0Size, 64);
-    setProperty("BAR2Phys", fInfo.bar2Phys, 64);
-    setProperty("BAR2Size", fInfo.bar2Size, 64);
+    setProperty("BAR2Phys", fBar2Phys, 64);
+    setProperty("BAR2Size", fBar2Size, 64);
     setProperty("BAR5Phys", fInfo.bar5Phys, 64);
     setProperty("BAR5Size", fInfo.bar5Size, 64);
     setProperty("IPDiscoveryMagic", static_cast<uint64_t>(fInfo.ipDiscoveryMagic), 32);

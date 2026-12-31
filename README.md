@@ -12,7 +12,7 @@
 <p>
   <img src="https://img.shields.io/badge/Platform-macOS%20x86__64-0D1117?style=for-the-badge&logo=apple&logoColor=white" alt="Platform: macOS x86_64" />
   <img src="https://img.shields.io/badge/Target-GFX9%20%7C%20RDNA%202%E2%80%934-ED1C24?style=for-the-badge&logo=amd&logoColor=white" alt="Target: GFX9 and RDNA 2-4" />
-  <img src="https://img.shields.io/badge/Milestones-M0%E2%80%93M4B%20%26%20M5A%E2%80%93M5D-2EA043?style=for-the-badge" alt="Milestones M0-M4B and M5A-M5D" />
+  <img src="https://img.shields.io/badge/Milestones-M0%E2%80%93M4B%20%26%20M5A%20%26%20M5C%E2%80%93M5D-2EA043?style=for-the-badge" alt="Milestones M0-M4B, M5A, and M5C-M5D" />
   <img src="https://img.shields.io/badge/Stack-C%2B%2B17%20%E2%80%A2%20Rust%20%E2%80%A2%20Obj--C-1F6FEB?style=for-the-badge" alt="C++17, Rust, Objective-C" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="License: MIT" /></a>
 </p>
@@ -32,7 +32,7 @@
 ---
 
 > [!NOTE]
-> **Experimental Bring-Up Stack (Milestones M0–M4B & M5A–M5D Complete)**
+> **Experimental Bring-Up Stack (Milestones M0–M4B, M5A, M5C–M5D Complete; M5B In Progress)**
 > Every kext, hardware probe, and userspace interposer is **100% dormant by default** until explicitly opted in via boot-args or environment variables. Full desktop rendering requires completing live DCN CRTC mode-setting/flips (**M4C**) and Metal render pipelines (**M5E**).
 
 ## ✨ What's Inside
@@ -114,7 +114,7 @@ PCI IDs registered in [`kext/Bringup/AMDGPUDeviceTable.hpp`](kext/Bringup/AMDGPU
 
 ```text
 AMDMacGPU/
-├── .github/workflows/build.yml                 # CI: 8 C++ tests, kexts, C11/ObjC/Rust tests, shader harness, RADV job
+├── .github/workflows/build.yml                 # CI: 8 C++ tests, consistency check, kexts, C11/ObjC/Rust tests, shader harness, RADV job
 ├── docs/assets/banner.png                      # Repository hero banner
 ├── kext/
 │   ├── Bringup/                                # OpenCore Boot-KC kext (org.amdmacgpu.Bringup)
@@ -173,6 +173,7 @@ AMDMacGPU/
     ├── install_fb_kext.sh                      # Installs/uninstalls AMDMacGPUFB.kext in /Library/Extensions
     ├── gen_libdrm_pc.sh                        # Generates libdrm.pc and libdrm_amdgpu.pc
     ├── build_radv_darwin.sh                    # Builds Mesa RADV (libvulkan_radeon.dylib + ACO) & Vulkan ICD
+    ├── check_consistency.py                    # Read-only repo checks: device IDs, plists, bundle IDs, versions, patch hunks
     ├── install_metal_bundle.sh                 # Installs/uninstalls AMDMacGPUMetal.bundle in /Library/GPUBundles
     └── meson/x86_64-apple-darwin.ini           # Meson cross-file for arm64 -> x86_64 Mesa RADV builds
 ```
@@ -260,14 +261,19 @@ cargo test \
 <summary><strong>3. Build Mesa RADV (libvulkan_radeon.dylib + ACO) for x86_64 macOS</strong></summary>
 
 ```bash
-# Verify shim, pkg-config files, patches & Meson cross-file
+# Read-only repo checks (no SDK, no hardware)
+python3 tools/check_consistency.py
+
+# Verify shim, pkg-config files, patch structure & Meson cross-file, then stop (no clone)
 bash tools/build_radv_darwin.sh --check-only
 
 # Full Mesa 26.2.4 RADV + ACO build (no LLVM, OpenGL, X11, or Wayland)
 bash tools/build_radv_darwin.sh
 ```
 
-Outputs `build/mesa-radv/install-x86_64/lib/libvulkan_radeon.dylib` and `radeon_icd.x86_64.json`. You can also trigger this in GitHub Actions via **Actions → Build AMDMacGPU → Run workflow → `build_mesa_radv: true`**.
+> **Current status:** `--check-only` passes. The full build stops at step 5 because patch 0002 does not yet apply to upstream `mesa-26.2.4`. Its `os_drm.h` and `open()` hunks were checked against upstream excerpts; the `fail_fd` close hunk is still being corrected. The builder prints git's exact reason when a patch fails.
+
+When it succeeds, it outputs `build/mesa-radv/install-x86_64/lib/libvulkan_radeon.dylib` and `radeon_icd.x86_64.json`. You can also trigger this in GitHub Actions via **Actions → Build AMDMacGPU → Run workflow → `build_mesa_radv: true`**.
 
 </details>
 
@@ -425,7 +431,7 @@ Compile-time locked via `static_assert` in [`AMDGPUDeviceTable.hpp`](kext/Bringu
 | **M4A** | Decoupled `AMDMacGPUFB.kext` (`IOFramebuffer`), UEFI GOP inheritance, DCN 2.x–4.0 `OTG0`/`HUBP0` probe | ✅ Done |
 | **M4B** | Passive IORegistry EDID, DCN DP I2C-over-AUX 128/256-byte EDID reader, native DDC, 16-mode table | ✅ Done |
 | **M5A** | Darwin `libdrm_amdgpu` winsys shim (`amdgpu_darwin_drm.h`, `drm_shim.rs`) + Navi 32 mock & C11 test | ✅ Done |
-| **M5B** | `xf86drm.h` & `libdrm/*` headers, `libdrm*.pc` (`2.4.133`), Mesa 26.2.x Darwin patches, `x86_64` cross-file & `build_radv_darwin.sh` | ✅ Done |
+| **M5B** | `xf86drm.h` & `libdrm/*` headers, `libdrm*.pc` (`2.4.133`), Mesa 26.2.x Darwin patches, `x86_64` cross-file & `build_radv_darwin.sh` | 🚧 In progress (patch 0002 is being corrected against upstream Mesa 26.2.4; see the build section) |
 | **M5C** | Self-contained `/Library/GPUBundles/AMDMacGPUMetal.bundle`, `libAMDMacGPUMetalHook.dylib` interposer & Obj-C bundle test | ✅ Done |
 | **M5D** | `MTLFunction`, `MTLComputePipelineState`, `MTLComputeCommandEncoder`, `metal2vulkan` compile & dynamic Vulkan 1.3 dispatch | ✅ Done |
 | **M4C** | Live DCN CRTC/DCCG mode-setting, page flips, and hardware cursor plane programming | 🚧 Planned |

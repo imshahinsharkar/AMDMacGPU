@@ -271,7 +271,7 @@ bash tools/build_radv_darwin.sh --check-only
 bash tools/build_radv_darwin.sh
 ```
 
-> **Current status:** `--check-only` passes. The full build stops at step 5 because patch 0002 does not yet apply to upstream `mesa-26.2.4`. Its `os_drm.h` and `open()` hunks were checked against upstream excerpts; the `fail_fd` close hunk is still being corrected. The builder prints git's exact reason when a patch fails.
+> **Current status:** `--check-only` passes. Patch 0002's three hunks were rewritten against the upstream `mesa-26.2.4` text and checked, but the full build has not been re-run since. The builder prints git's exact reason if a hunk fails. The patch also assumes `radv_physical_device.c` includes `util/os_drm.h`, which the compile step will confirm.
 
 When it succeeds, it outputs `build/mesa-radv/install-x86_64/lib/libvulkan_radeon.dylib` and `radeon_icd.x86_64.json`. You can also trigger this in GitHub Actions via **Actions → Build AMDMacGPU → Run workflow → `build_mesa_radv: true`**.
 

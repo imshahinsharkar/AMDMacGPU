@@ -65,9 +65,12 @@ diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physica
     if (fd < 0) {
        return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "Could not open device %s: %m", path);
     }
-@@ -2340,4 +2340,4 @@
+@@ -2866,7 +2866,7 @@ fail_alloc:
+    vk_free(&instance->vk.alloc, pdev);
  fail_fd:
--   close(fd);
-+   os_drm_close(fd);
-    return result;
- }
+    if (fd != -1)
+-      close(fd);
++      os_drm_close(fd);
+    if (wsi_master_fd != -1)
+       close(wsi_master_fd);
+    if (wsi_syncobj_fd != -1)

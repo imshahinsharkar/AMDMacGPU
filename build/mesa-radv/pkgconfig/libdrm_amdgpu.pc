@@ -1,0 +1,10 @@
+prefix=/home/claude/work/AMDMacGPU-main
+includedir=/home/claude/work/AMDMacGPU-main/userspace/metal-bundle/include
+libdir=/home/claude/work/AMDMacGPU-main/userspace/metal-bundle/target/x86_64-apple-darwin/release
+
+Name: libdrm_amdgpu
+Description: AMDMacGPU Darwin libdrm_amdgpu shim
+Version: 2.4.133
+Requires: libdrm
+Cflags: -I${includedir} -I${includedir}/libdrm -DLIBDRM_DARWIN_SHIM=1
+Libs: -L${libdir} -lamdmacgpu_metal_bridge

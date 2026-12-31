@@ -1,5 +1,9 @@
 # Changelog
 
+## libdrm shim: syncobj and capability stubs
+- `xf86drm.h` declares `drmGetCap`, `DRM_CAP_SYNCOBJ(_TIMELINE)` (0x13/0x14, verified against upstream `drm.h`), and the `drmSyncobj*` family with libdrm signatures. They are `static inline` and return `-ENOTSUP`, because Darwin has no DRM syncobj support. `drmGetCap` reports 0.
+- Fixes the `u_sync_provider.c` compile failure in Mesa's ninja build. Call shapes were type-checked against the header with `-Werror`.
+
 ## Builder preflight
 - `build_radv_darwin.sh` checks for `meson`, `ninja`, and the Python modules `mako`, `pyyaml`, `pycparser` before cloning Mesa, and prints the install command if any are missing. `--check-only` is unaffected.
 

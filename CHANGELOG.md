@@ -1,5 +1,8 @@
 # Changelog
 
+## Builder preflight
+- `build_radv_darwin.sh` checks for `meson`, `ninja`, and the Python modules `mako`, `pyyaml`, `pycparser` before cloning Mesa, and prints the install command if any are missing. `--check-only` is unaffected.
+
 ## Bring-up compile fixes (IOKit)
 - `AMDGPUBringup.hpp` now declares every method `AMDGPUBringup.cpp` defines (16 were missing).
 - Declared `AMDGPUBringupUserClient`, which the `.cpp` implements but never declared.

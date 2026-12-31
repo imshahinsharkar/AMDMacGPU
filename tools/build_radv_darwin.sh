@@ -160,6 +160,24 @@ if [[ "${CHECK_ONLY}" == "1" ]]; then
   exit 0
 fi
 
+# Preflight: fail before the ~108 MB clone if the Mesa build tools are missing.
+if [[ "${CHECK_ONLY}" != "1" ]]; then
+  missing=()
+  for tool in meson ninja; do
+    command -v "${tool}" >/dev/null 2>&1 || missing+=("${tool}")
+  done
+  for mod in mako yaml pycparser; do
+    python3 -c "import ${mod}" >/dev/null 2>&1 || missing+=("python3 module '${mod}'")
+  done
+  if (( ${#missing[@]} > 0 )); then
+    echo "error: missing Mesa build prerequisites: ${missing[*]}" >&2
+    echo "install them with one of:" >&2
+    echo "  brew install meson ninja && pip3 install --user mako pyyaml pycparser" >&2
+    echo "  pip3 install --user meson ninja mako pyyaml pycparser" >&2
+    exit 1
+  fi
+fi
+
 echo "[4/6] Cloning upstream Mesa ${MESA_TAG}..."
 rm -rf "${MESA_DIR}"
 mkdir -p "${WORK_DIR}"

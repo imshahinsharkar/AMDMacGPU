@@ -121,3 +121,11 @@ jobs:
         run: |
           set -euo pipefail
           bash tools/build_radv_darwin.sh
+
+  consistency:
+    name: Repo consistency (read-only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check device IDs, plists, bundle IDs, versions, and Mesa hunks
+        run: python3 tools/check_consistency.py

@@ -99,6 +99,9 @@ PCI IDs registered in [`kext/Bringup/AMDGPUDeviceTable.hpp`](kext/Bringup/AMDGPU
 | `0x747E` | **RDNA 3** | Navi 32 / RX 7800 XT | dGPU |
 | `0x744C` | **RDNA 3** | Navi 31 / RX 7900 XTX | dGPU |
 | `0x7550` | **RDNA 4** | Navi 48 / RX 9070 XT | dGPU |
+| `0x164C` | **GFX9** | Lucienne / Vega iGPU | APU |
+| `0x73DF` | **RDNA 2** | Navi 22 / RX 6700 XT | dGPU |
+| `0x7480` | **RDNA 3** | Navi 33 / RX 7600 | dGPU |
 
 <sub>Only the device IDs above are matched by the kext personalities (<code>IOPCIMatch</code> in each <code>Info.plist</code>). To support another AMD GPU, add its ID to <code>kAmddgpuDeviceTable</code> in <code>AMDGPUDeviceTable.hpp</code> and to both <code>IOPCIMatch</code> lists.</sub>
 

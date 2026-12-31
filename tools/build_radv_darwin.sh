@@ -3,6 +3,17 @@ set -euo pipefail
 
 export PATH="/opt/local/bin:/opt/local/sbin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
 
+CHECK_ONLY=0
+case "${1:-}" in
+  "") ;;
+  --check-only) CHECK_ONLY=1 ;;
+  -h|--help)
+    echo "usage: $0 [--check-only]"
+    echo "  --check-only  validate tools, patch files and cross-file, then stop before cloning Mesa"
+    exit 0 ;;
+  *) echo "error: unknown argument '$1' (try --help)" >&2; exit 2 ;;
+esac
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MESA_TAG="${MESA_TAG:-mesa-26.2.4}"
 MESA_REPO_URL="${MESA_REPO_URL:-https://gitlab.freedesktop.org/mesa/mesa.git}"
@@ -51,6 +62,8 @@ apply_darwin_patch() {
   fi
 
   echo "error: failed to apply $(basename "${patch_file}") cleanly against ${MESA_TAG}" >&2
+  echo "git's reason (the hunk that did not match the source):" >&2
+  git -C "${MESA_DIR}" apply --check -v --whitespace=nowarn "${lf_patch}" >&2 || true
   rm -f "${lf_patch}"
   return 1
 }
@@ -99,6 +112,53 @@ for f in "${CROSS_FILE}" "${PATCH_0001}" "${PATCH_0002}"; do
   fi
   echo "OK: ${f}"
 done
+# Structural check (no repo needed). git apply --stat is too lenient for this, so
+# count each hunk's body lines against its @@ header ourselves.
+for f in "${PATCH_0001}" "${PATCH_0002}"; do
+  if ! python3 - "${f}" <<'PY'
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+bad = False
+i = 0
+while i < len(lines):
+    m = re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", lines[i])
+    if not m:
+        i += 1
+        continue
+    want_old = int(m.group(1) or 1)
+    want_new = int(m.group(2) or 1)
+    i += 1
+    old = new = 0
+    while i < len(lines) and not lines[i].startswith(("@@", "diff --git", "-- ")):
+        l = lines[i]
+        if l == "" and i == len(lines) - 1:
+            break
+        if l.startswith("+"):
+            new += 1
+        elif l.startswith("-"):
+            old += 1
+        elif l.startswith("\\"):
+            pass
+        else:
+            old += 1
+            new += 1
+        i += 1
+    if (old, new) != (want_old, want_new):
+        print(f"hunk header -{want_old}/+{want_new} but body is -{old}/+{new}")
+        bad = True
+sys.exit(1 if bad else 0)
+PY
+  then
+    echo "error: malformed patch (hunk header does not match its body): ${f}" >&2
+    exit 1
+  fi
+done
+echo "Patch structure OK. Context is only verified against ${MESA_TAG} in step 5."
+
+if [[ "${CHECK_ONLY}" == "1" ]]; then
+  echo "--check-only: stopping before the Mesa clone. Nothing was cloned or built past step 3."
+  exit 0
+fi
 
 echo "[4/6] Cloning upstream Mesa ${MESA_TAG}..."
 rm -rf "${MESA_DIR}"

@@ -6,7 +6,7 @@ Subject: [PATCH 3/4] amd/radv: guard major/minor macros and close fd via shim on
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -2475,15 +2475,27 @@
+@@ -2475,14 +2475,21 @@
 +#if defined(__APPLE__) && !defined(major)
 +#define major(d) ((int)(((uint32_t)(d) >> 24) & 0xff))
 +#endif
@@ -28,7 +28,7 @@ diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physica
     } else {
        p->drmHasRender = false;
     }
-@@ -2540,7 +2552,11 @@
+@@ -2540,4 +2552,8 @@
  fail_fd:
 -   close(fd);
 +#if defined(__APPLE__)

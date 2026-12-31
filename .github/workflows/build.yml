@@ -95,15 +95,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          clang++ -std=c++17 -Wall -Wextra -Werror \
-            -Ikext/Bringup \
-            tests/ip_discovery_test.cpp -o /tmp/ip_discovery_test
-          /tmp/ip_discovery_test
-
-          clang++ -std=c++17 -Wall -Wextra -Werror \
-            -Ikext/Bringup \
-            tests/smn_status_test.cpp -o /tmp/smn_status_test
-          /tmp/smn_status_test
+          for t in tests/*_test.cpp; do
+            n=$(basename "$t" .cpp)
+            clang++ -std=c++17 -Wall -Wextra -Werror \
+              -Ikext/Bringup -Ikext/Framebuffer \
+              "$t" -o "/tmp/$n"
+            "/tmp/$n"
+          done
 
       - name: Run air-translate integration test
         if: >-

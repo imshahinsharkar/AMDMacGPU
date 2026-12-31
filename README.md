@@ -100,7 +100,7 @@ PCI IDs registered in [`kext/Bringup/AMDGPUDeviceTable.hpp`](kext/Bringup/AMDGPU
 | `0x744C` | **RDNA 3** | Navi 31 / RX 7900 XTX | dGPU |
 | `0x7550` | **RDNA 4** | Navi 48 / RX 9070 XT | dGPU |
 
-<sub>Any other AMD Display Controller (<code>Vendor 0x1002</code>, PCI Class <code>0x03</code>) still attaches for diagnostic telemetry and reports as <code>Unknown AMD GPU</code> until added to <code>kKnownDevices</code>.</sub>
+<sub>Only the device IDs above are matched by the kext personalities (<code>IOPCIMatch</code> in each <code>Info.plist</code>). To support another AMD GPU, add its ID to <code>kAmddgpuDeviceTable</code> in <code>AMDGPUDeviceTable.hpp</code> and to both <code>IOPCIMatch</code> lists.</sub>
 
 ---
 
@@ -111,7 +111,7 @@ PCI IDs registered in [`kext/Bringup/AMDGPUDeviceTable.hpp`](kext/Bringup/AMDGPU
 
 ```text
 AMDMacGPU/
-├── .github/workflows/build.yml                 # CI: 6 C++ tests, kexts, C11/ObjC/Rust tests, shader harness, RADV job
+├── .github/workflows/build.yml                 # CI: 8 C++ tests, kexts, C11/ObjC/Rust tests, shader harness, RADV job
 ├── docs/assets/banner.png                      # Repository hero banner
 ├── kext/
 │   ├── Bringup/                                # OpenCore Boot-KC kext (org.amdmacgpu.Bringup)
@@ -129,7 +129,9 @@ AMDMacGPU/
 │       └── Info.plist / kmod_info.c / Makefile
 ├── patches/mesa-radv-darwin/                   # Minimal Mesa 26.2.x Darwin RADV patch set (M5B)
 │   ├── 0001-meson-enable-radv-on-darwin.patch
-│   └── 0002-radv-darwin-winsys-shim.patch
+│   ├── 0002-radv-darwin-winsys-shim.patch
+│   ├── 0003-radv-darwin-fd-cleanup-and-devid.patch
+│   └── 0004-radv-darwin-syncobj-and-wsi-stubs.patch
 ├── userspace/metal-bundle/                     # Rust IOKit/DRM/Metal runtime, CLI, ObjC bundle & shader harness
 │   ├── Cargo.toml                              # cdylib + staticlib + rlib + amdgpu-probe + optional air-translate
 │   ├── libdrm_darwin.pc.in                     # pkg-config template for libdrm (2.4.133)
@@ -189,10 +191,10 @@ AMDMacGPU/
 
 ```bash
 # Clone MacKernelSDK
-git clone [https://github.com/acidanthera/MacKernelSDK.git](https://github.com/acidanthera/MacKernelSDK.git)
+git clone https://github.com/acidanthera/MacKernelSDK.git
 
-# Run all 6 host-side C++17 kernel unit tests
-for t in ip_discovery_test smn_status_test allocator_test pm4_ring_test dcn_probe_test dcn_aux_test; do
+# Run all 8 host-side C++17 kernel unit tests
+for t in ip_discovery_test smn_status_test allocator_test pm4_ring_test hw_init_test dcn_probe_test dcn_aux_test dcn_flip_test; do
   clang++ -std=c++17 -Wall -Wextra -Werror "tests/${t}.cpp" -o "/tmp/${t}"
   "/tmp/${t}"
 done

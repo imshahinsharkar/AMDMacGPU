@@ -14,6 +14,9 @@ static constexpr uint64_t kVramReserveTopStandard    = 32ULL * 1024ULL * 1024ULL
 static constexpr uint64_t kVramReserveBottomSmall    = 16ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kVramReserveTopSmall       = 8ULL * 1024ULL * 1024ULL;
 
+// GPU page size used by VRAM/GART allocations (4 KiB)
+static constexpr uint64_t kGpuPageSize               = 4096ULL;
+
 // AMD GMC GART 64-bit Page Table Entry (PTE) bits (Linux amdgpu_vm.h)
 static constexpr uint64_t kAmdgpuPteValid            = 1ULL << 0;
 static constexpr uint64_t kAmdgpuPteSystem           = 1ULL << 1;
@@ -50,7 +53,7 @@ static inline void amdgpuComputeSafeVramArena(uint64_t totalVramBytes,
 }
 
 static inline uint64_t amdgpuEncodeGartPte(uint64_t hostPhysAddr, AMDGpuFamily family) {
-    const uint64_t mtype = (family == kFamilyGfx9Apu)
+    const uint64_t mtype = (family == kAmddgpuFamilyVega)
         ? kAmdgpuPteMtypeVg10Uc
         : kAmdgpuPteMtypeNv10Uc;
 

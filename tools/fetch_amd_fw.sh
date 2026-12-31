@@ -1,7 +1,7 @@
+#!/usr/bin/env bash
 # Copyright (c) 2026 Shahin Sharkar
 # SPDX-License-Identifier: MIT
 
-#!/usr/bin/env bash
 set -euo pipefail
 
 # Usage: ./tools/fetch_amd_fw.sh green_sardine  (or navi32 / navi48 / yellow_carp)

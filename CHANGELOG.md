@@ -1,0 +1,36 @@
+# Changelog
+
+## Review pass (2026-12-31)
+
+### Fixed: builds and tests
+- **Duplicate IP-discovery structs.** `AMDGPUSmnStatus.hpp` redefined `AMDGpuIpBlockOut` and `AMDGpuIpDiscoveryResult` with a different layout. Any translation unit including both headers failed to compile. The duplicates are removed; the header now uses the definitions in `AMDGPUIPDiscovery.hpp` / `AMDGPUDeviceTable.hpp`.
+- **Undefined names.** `kGpuPageSize` was used but never defined (now in `AMDGPUAllocator.hpp`). `kFamilyGfx9Apu`, `kFamilyRdna2/3/4` were used where the real enumerators are `kAmddgpuFamily*` (`AMDGPUPm4Ring.hpp`, `AMDGPUAllocator.hpp`, tests).
+- **Family type mismatch.** SMN layout code compared the driver's `AMDGpuFamily` enum against kernel family IDs (142/145/146), so the Navi 3 / Navi 4 paths could never match. All family checks now use `AMDGpuFamily`.
+- **Test expectations.** `hw_init_test` used an address whose `>>8` / `>>40` fields did not produce the asserted values; corrected to `0x0000010202000000`.
+- **PSP bootloader-ready bit.** The decoder checked bit 0 of `C2PMSG_33`. Upstream amdgpu (`psp_v13_0_wait_for_bootloader`) uses bit 31 of `C2PMSG_35`; decoder updated to match.
+- **C test.** `drm_shim_c_test.c` now sees POSIX `setenv` under `-std=c11`.
+
+### Fixed: device support
+- **Device table.** There were two tables (`kAmddgpuDeviceTable` with 2 entries, `kKnownDevices` with 8). Consolidated into `kAmddgpuDeviceTable` with every ID listed in the README, including Barcelo `0x15E7` (the device reported by `system_profiler` on the reference machine).
+- **Cezanne vs Lucienne.** `0x164C` was labelled Cezanne; it is Lucienne. Cezanne is `0x1638`.
+- **Rembrandt GC version** corrected to 10.3.x.
+- **PCI match lists.** `IOPCIMatch` in both kext plists matched only `0x1636` and `0x747e`; now matches every ID in the table, including `0x15e7`.
+- **HW IDs.** Verified against upstream `soc15_hw_ip.h`: MP1=1, NBIF=108, MP0=255, GC=11, SDMA0=42, DMU=271. The previous NBIF=3, MP0=108, GC=8 and DCN=12 values were wrong.
+
+### Fixed: packaging and config
+- **Bundle identifiers.** Plists used `com.amdmacgpu.driver.*`; `kmod_info.c`, the README and `install_fb_kext.sh` use `org.amdmacgpu.*`. Plists now use `org.amdmacgpu.Bringup` and `org.amdmacgpu.Framebuffer`.
+- **kmod versions** aligned with `CFBundleVersion` (0.6.0 / 0.4.0).
+- **Makefile dependencies** now include `AMDGPUUserClientAbi.hpp` and `AMDGPUDeviceTable.hpp`.
+- **`tools/fetch_amd_fw.sh`** shebang moved to line 1 (was ignored after comments).
+- **README** test loop listed 6 of 8 C++ tests and contained a malformed `git clone` line; both fixed. Patch tree lists all four patches. Device-ID note no longer refers to a removed table.
+- **CI and `local_verify_hackintosh.sh`** now run every C++ host test (previously 2 in CI, 2 locally).
+
+### Fixed: Mesa patches
+- Hunk headers in all four patches did not match their bodies, so `git apply` rejected them. Headers recomputed from the bodies; all four now parse.
+- Subject numbering changed from `1/2, 2/2, 3/4, 4/4` to `n/4`.
+
+## Known open items (not verified)
+- **Mesa patch context.** The pinned Mesa tag (`mesa-26.2.4`) could not be fetched from the review environment, so the context lines in patches 0001-0004 have not been checked against real Mesa source. Run `git apply --check` against the tag before relying on them.
+- **Kext compilation.** The kexts need the macOS SDK / MacKernelSDK and were not compiled. The combined-header check excludes `AMDGPUBringup.hpp` because it needs IOKit headers.
+- **Rust and ObjC.** `userspace/metal-bundle` (Rust) and `tests/metal_bundle_objc_test.m` were not built; they need macOS and Cargo.
+- **Device IDs not on hand.** `0x164C`, `0x164D`, `0x15BF`, `0x7550` come from the README and public amdgpu IDs; confirm each against a live `ioreg` capture before relying on it.

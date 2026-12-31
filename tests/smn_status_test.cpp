@@ -15,7 +15,7 @@ int main() {
         ip.blocks[2] = { 0, kHwIdMp1,  0, 13, 0, 0, 0, 0, 0, 1, 0, { 0x00016000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
 
         AMDGpuFwStatusOut fw {};
-        amdgpuInitFwStatusLayout(&ip, kFamilyRdna3, 3, &fw);
+        amdgpuInitFwStatusLayout(&ip, kAmddgpuFamilyNavi3, 3, &fw);
 
         assert(fw.pcieIndex2Reg == 0x000Eu);
         assert(fw.pcieData2Reg == 0x000Fu);
@@ -47,7 +47,7 @@ int main() {
         ip.blocks[1] = { 0, kHwIdMp1,  0, 9, 0,  0, 0, 0, 0, 1, 0, { 0x00016000ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL } };
 
         AMDGpuFwStatusOut fw {};
-        amdgpuInitFwStatusLayout(&ip, kFamilyGfx9Apu, 3, &fw);
+        amdgpuInitFwStatusLayout(&ip, kAmddgpuFamilyVega, 3, &fw);
 
         assert(fw.pcieIndex2Reg == 0x800Eu);
         assert(fw.pcieData2Reg == 0x800Fu);

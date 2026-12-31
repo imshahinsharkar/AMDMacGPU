@@ -5,47 +5,16 @@
 #define AMDGPU_SMN_STATUS_HPP
 
 #include <cstdint>
+#include "AMDGPUDeviceTable.hpp"
+#include "AMDGPUIPDiscovery.hpp"
 
-struct AMDGpuIpBlockOut {
-    uint32_t dieId;
-    uint32_t hwId;
-    uint32_t instanceNumber;
-    uint32_t major;
-    uint32_t minor;
-    uint32_t revision;
-    uint32_t harvestMask;
-    uint32_t subRev;
-    uint32_t numBaseAddress;
-    uint32_t maxInstance;
-    uint32_t reserved;
-    uint64_t baseAddresses[6];
-};
 
-struct AMDGpuIpDiscoveryResult {
-    uint32_t totalBlocks;
-    AMDGpuIpBlockOut blocks[64];
-};
 
-namespace amdgpu_ip_detail {
-
-static inline void zeroBytes(void *dst, unsigned long size) {
-    auto *bytes = static_cast<unsigned char *>(dst);
-    for (unsigned long i = 0; i < size; ++i) {
-        bytes[i] = 0u;
-    }
-}
-
-} // namespace amdgpu_ip_detail
-
-// GPU family identifiers shared with Bringup / SMN bring-up tests
-static constexpr uint32_t kFamilyGfx9Apu = 142u;
-static constexpr uint32_t kFamilyRdna3   = 145u;
-static constexpr uint32_t kFamilyNavi4   = 146u;
 
 // IP discovery hardware block IDs
-static constexpr uint32_t kHwIdMp1  = 1u;
-static constexpr uint32_t kHwIdNbif = 3u;
-static constexpr uint32_t kHwIdMp0  = 108u;
+static constexpr uint32_t kHwIdMp1  = 1u;    // MP1_HWID   (soc15_hw_ip.h)
+static constexpr uint32_t kHwIdNbif = 108u;  // NBIF_HWID  (soc15_hw_ip.h)
+static constexpr uint32_t kHwIdMp0  = 255u;  // MP0_HWID   (soc15_hw_ip.h)
 
 // Default NBIF MMIO bases when IP discovery omits NBIF
 static constexpr uint32_t kDefaultNbifBaseStd     = 0x00000000u;
@@ -63,7 +32,8 @@ static constexpr uint32_t kSmnMp1FwFlagsAddrV9  = 0x03B10028u;
 static constexpr uint32_t kSmnMp1PubCtrlAddr    = 0x03B10B14u;
 
 // PSP / MP1 status bitmasks
-static constexpr uint32_t kPspBootloaderReadyMask = 1u << 0;
+// Bootloader ready = bit 31 of MP0_SMN_C2PMSG_35 (amdgpu psp_v13_0_wait_for_bootloader)
+static constexpr uint32_t kPspBootloaderReadyMask = 0x80000000u;
 static constexpr uint32_t kPspSosAliveMask        = 1u << 1;
 
 static constexpr uint32_t kMp1FwFlagsIntrEnMask   = 1u << 0;
@@ -105,7 +75,7 @@ struct AMDGpuFwStatusOut {
 };
 
 static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult *ip,
-                                                  uint32_t family,
+                                                  AMDGpuFamily family,
                                                   AMDGpuFwStatusOut *out) {
     if (!out) return;
     amdgpu_ip_detail::zeroBytes(out, sizeof(*out));
@@ -120,7 +90,7 @@ static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult
             const AMDGpuIpBlockOut &b = ip->blocks[i];
             if (b.dieId != 0u || b.instanceNumber != 0u || b.numBaseAddress == 0u) continue;
 
-            if ((b.hwId == kHwIdNbif || b.hwId == 108u) && !hasNbif) { // NBIO / NBIF
+            if (b.hwId == kHwIdNbif && !hasNbif) { // NBIF
                 nbifBase  = static_cast<uint32_t>(b.baseAddresses[0]);
                 nbifMajor = b.major;
                 nbifMinor = b.minor;
@@ -138,12 +108,12 @@ static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult
     }
 
     if (!hasNbif) {
-        nbifBase = (family == kFamilyGfx9Apu) ? kDefaultNbifBaseGfx9Apu : kDefaultNbifBaseStd;
+        nbifBase = (family == kAmddgpuFamilyVega) ? kDefaultNbifBaseGfx9Apu : kDefaultNbifBaseStd;
     }
 
     const bool isNbioV711 = hasNbif
         ? (nbifMajor == 7u && nbifMinor == 11u)
-        : (family == kFamilyRdna3 || family == kFamilyNavi4);
+        : (family == kAmddgpuFamilyNavi3 || family == kAmddgpuFamilyNavi4);
     const bool useLegacyV9Smn = (out->mp1Major != 0u && out->mp1Major < 11u);
     const uint32_t idxOffset  = isNbioV711 ? kNbioPcieIndex2V711 : kNbioPcieIndex2Std;
     const uint32_t dataOffset = isNbioV711 ? kNbioPcieData2V711  : kNbioPcieData2Std;
@@ -157,7 +127,7 @@ static inline void amdgpuPopulateFwStatusAddresses(const AMDGpuIpDiscoveryResult
 }
 
 static inline void amdgpuInitFwStatusLayout(const AMDGpuIpDiscoveryResult *ip,
-                                            uint32_t family,
+                                            AMDGpuFamily family,
                                             uint32_t revisionId,
                                             AMDGpuFwStatusOut *out) {
     if (!out) return;
@@ -174,7 +144,7 @@ static inline void amdgpuDecodeFwStatusFlags(AMDGpuFwStatusOut *out) {
                          kFwFlagSmuResponseReady |
                          kFwFlagSmuInReset);
 
-    const uint32_t pspWord = (out->mp0C2pMsg33 != 0u) ? out->mp0C2pMsg33 : out->mp0C2pMsg35;
+    const uint32_t pspWord = out->mp0C2pMsg35;  // bootloader status register
     if ((pspWord & kPspBootloaderReadyMask) != 0u) {
         out->probeFlags |= kFwFlagPspBootloaderReady;
     }

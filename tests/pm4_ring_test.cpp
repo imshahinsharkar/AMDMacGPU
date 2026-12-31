@@ -36,7 +36,7 @@ int main() {
         const uint64_t ringGpu = 0x0000000100000000ULL;
         const uint64_t wbGpu   = 0x0000000100010000ULL;
         const uint64_t ibGpu   = 0x0000000100020000ULL;
-        const uint32_t dbOff   = amdgpuDefaultGfxDoorbellDwordOffset(kFamilyRdna3);
+        const uint32_t dbOff   = amdgpuDefaultGfxDoorbellDwordOffset(kAmddgpuFamilyNavi3);
 
         assert(dbOff == 0x0060u);
         assert(ring.init(ringBuf.data(), 256u, ringGpu, wbBuf, wbGpu, dbOff));

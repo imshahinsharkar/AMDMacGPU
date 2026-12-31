@@ -33,10 +33,22 @@ struct AMDGpuDeviceEntry {
 };
 
 static constexpr AMDGpuDeviceEntry kAmddgpuDeviceTable[] = {
-    // Renoir APU (verified from ioreg: AMD Radeon RX Renoir Graphics, rev 0xC4, subsys 0x1EC2)
-    { 0x1002u, 0x1636u, kAmddgpuFamilyVega,  1u, 9u,  0u, "Radeon RX Renoir Graphics" },
-    // Navi 32 / RDNA 3 reference entry used in userspace mock bring-up
-    { 0x1002u, 0x747Eu, kAmddgpuFamilyNavi3, 0u, 11u, 0u, "Radeon RX 7800 XT / 7700 XT (Navi 32)" },
+    // GFX9 (Vega) APUs - Barcelo verified via ioreg/system_profiler on Tahoe (0x15E7, rev 0xC4)
+    { 0x1002u, 0x15E7u, kAmddgpuFamilyVega,  1u, 9u,  0u, "Barcelo" },
+    { 0x1002u, 0x1636u, kAmddgpuFamilyVega,  1u, 9u,  0u, "Renoir" },
+    { 0x1002u, 0x1638u, kAmddgpuFamilyVega,  1u, 9u,  0u, "Cezanne" },
+    { 0x1002u, 0x164Cu, kAmddgpuFamilyVega,  1u, 9u,  0u, "Lucienne" },
+    // RDNA 2 APUs (GC 10.3.x)
+    { 0x1002u, 0x1681u, kAmddgpuFamilyNavi2, 1u, 10u, 3u, "Rembrandt" },
+    { 0x1002u, 0x164Du, kAmddgpuFamilyNavi2, 1u, 10u, 3u, "Rembrandt-R" },
+    // RDNA 3 APU (GC 11.0.x)
+    { 0x1002u, 0x15BFu, kAmddgpuFamilyNavi3, 1u, 11u, 0u, "Phoenix" },
+    // dGPUs
+    { 0x1002u, 0x73DFu, kAmddgpuFamilyNavi2, 0u, 10u, 3u, "Navi 22" },
+    { 0x1002u, 0x744Cu, kAmddgpuFamilyNavi3, 0u, 11u, 0u, "Navi 31" },
+    { 0x1002u, 0x747Eu, kAmddgpuFamilyNavi3, 0u, 11u, 0u, "Navi 32" },
+    { 0x1002u, 0x7480u, kAmddgpuFamilyNavi3, 0u, 11u, 0u, "Navi 33" },
+    { 0x1002u, 0x7550u, kAmddgpuFamilyNavi4, 0u, 12u, 0u, "Navi 48" },
 };
 
 // ABI-locked 72-byte status struct shared between AMDGPUBringupUserClient and userspace

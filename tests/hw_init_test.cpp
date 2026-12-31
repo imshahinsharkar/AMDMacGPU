@@ -293,7 +293,7 @@ int main() {
 
         // Verify bits above bit 39 (>> 40) populate ihBaseHi cleanly
         AMDGpuIhRingConfig hiCfg = cfg;
-        hiCfg.ihRingPhysAddr = 0x0000010020200000ULL;
+        hiCfg.ihRingPhysAddr = 0x0000010202000000ULL;
         AMDGpuIhRingProgram hiProg {};
         assert(amdgpuBuildIhRingConfig(hiCfg, &hiProg) == kM6Ok);
         assert(hiProg.ihBase == 0x02020000u && hiProg.ihBaseHi == 0x1u);

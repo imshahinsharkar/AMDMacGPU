@@ -12,17 +12,13 @@ TARGET_ARCH="${TARGET_ARCH:-x86_64}"
 mkdir -p "${LOCAL_TEST_DIR}" "${RADV_WORK_DIR}"
 
 echo "[1/4] Building and running C++ bring-up tests..."
-clang++ -std=c++17 -Wall -Wextra -Werror \
-  -I"${REPO_ROOT}/kext/Bringup" \
-  "${REPO_ROOT}/tests/ip_discovery_test.cpp" \
-  -o "${LOCAL_TEST_DIR}/ip_discovery_test"
-"${LOCAL_TEST_DIR}/ip_discovery_test"
-
-clang++ -std=c++17 -Wall -Wextra -Werror \
-  -I"${REPO_ROOT}/kext/Bringup" \
-  "${REPO_ROOT}/tests/smn_status_test.cpp" \
-  -o "${LOCAL_TEST_DIR}/smn_status_test"
-"${LOCAL_TEST_DIR}/smn_status_test"
+for t in "${REPO_ROOT}"/tests/*_test.cpp; do
+  n="$(basename "${t}" .cpp)"
+  clang++ -std=c++17 -Wall -Wextra -Werror \
+    -I"${REPO_ROOT}/kext/Bringup" -I"${REPO_ROOT}/kext/Framebuffer" \
+    "${t}" -o "${LOCAL_TEST_DIR}/${n}"
+  "${LOCAL_TEST_DIR}/${n}"
+done
 
 echo "[2/4] Running air_to_spirv test suite..."
 (

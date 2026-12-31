@@ -1,12 +1,12 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Shahin Sharkar <dev@shahins.eu.cc>
 Date: Wed, 30 Dec 2026 00:00:01 +0300
-Subject: [PATCH 2/2] amd/radv: route DRM open/ioctl through Darwin libdrm shim
+Subject: [PATCH 2/4] amd/radv: route DRM open/ioctl through Darwin libdrm shim
 
 diff --git a/src/util/os_drm.h b/src/util/os_drm.h
 --- a/src/util/os_drm.h
 +++ b/src/util/os_drm.h
-@@ -18,5 +18,37 @@
+@@ -18,11 +18,38 @@
  #include <xf86drm.h>
  
 +#if defined(__APPLE__)
@@ -48,14 +48,14 @@ diff --git a/src/util/os_drm.h b/src/util/os_drm.h
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -2320,6 +2320,6 @@
+@@ -2320,5 +2320,5 @@
     const char *path = drm_device->nodes[DRM_NODE_RENDER];
 -   fd = open(path, O_RDWR | O_CLOEXEC);
 +   fd = os_drm_open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0)
        return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
                         "Could not open device %s: %m", path);
-@@ -2340,7 +2340,7 @@
+@@ -2340,4 +2340,4 @@
  fail_fd:
 -   close(fd);
 +   os_drm_close(fd);

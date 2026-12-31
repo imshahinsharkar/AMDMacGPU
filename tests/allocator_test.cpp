@@ -65,8 +65,8 @@ int main() {
     // 3. AMD GART 64-bit PTE encoding (GFX9 vs RDNA)
     {
         const uint64_t phys = 0x0000000234567000ULL;
-        const uint64_t pteVega = amdgpuEncodeGartPte(phys, kFamilyGfx9Apu);
-        const uint64_t pteRdna = amdgpuEncodeGartPte(phys, kFamilyRdna3);
+        const uint64_t pteVega = amdgpuEncodeGartPte(phys, kAmddgpuFamilyVega);
+        const uint64_t pteRdna = amdgpuEncodeGartPte(phys, kAmddgpuFamilyNavi3);
 
         assert((pteVega & kAmdgpuPtePhysAddrMask) == phys);
         assert((pteVega & kAmdgpuPteValid) != 0ULL);

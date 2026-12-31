@@ -35,11 +35,7 @@ bool AMDGPUBringup::init(OSDictionary *dict) {
 }
 
 const AMDGpuDeviceEntry *AMDGPUBringup::lookupDevice(uint16_t devId) const {
-    const size_t count = sizeof(kKnownDevices) / sizeof(kKnownDevices[0]);
-    for (size_t i = 0; i < count; ++i) {
-        if (kKnownDevices[i].deviceId == devId) return &kKnownDevices[i];
-    }
-    return nullptr;
+    return amdgpuFindDeviceEntry(kAMDVendorID, devId);
 }
 
 IOService *AMDGPUBringup::probe(IOService *provider, SInt32 *score) {

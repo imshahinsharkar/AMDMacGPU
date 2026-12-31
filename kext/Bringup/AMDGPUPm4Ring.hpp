@@ -52,10 +52,10 @@ static inline uint32_t amdgpuDefaultGfxDoorbellDwordOffset(AMDGpuFamily family) 
     // Standard 64-bit aligned GFX_RING0 doorbell dword index inside BAR2
     // (Linux amdgpu_doorbell_index: 64-bit slot index << 1 -> dword offset)
     switch (family) {
-        case kFamilyGfx9Apu: return 0x0040u; // slot 0x20 (byte offset 0x100)
-        case kFamilyRdna2:   return 0x0060u; // slot 0x30 (byte offset 0x180)
-        case kFamilyRdna3:   return 0x0060u; // slot 0x30 (byte offset 0x180)
-        case kFamilyRdna4:   return 0x0060u; // slot 0x30 (byte offset 0x180)
+        case kAmddgpuFamilyVega: return 0x0040u; // slot 0x20 (byte offset 0x100)
+        case kAmddgpuFamilyNavi2: return 0x0060u; // slot 0x30 (byte offset 0x180)
+        case kAmddgpuFamilyNavi3: return 0x0060u; // slot 0x30 (byte offset 0x180)
+        case kAmddgpuFamilyNavi4: return 0x0060u; // slot 0x30 (byte offset 0x180)
         default:             return 0x0040u;
     }
 }

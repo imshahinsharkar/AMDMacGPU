@@ -168,24 +168,16 @@ struct AMDGpuRingStatsOut {
     uint64_t reserved;
 };
 
-static constexpr AMDGpuDeviceEntry kKnownDevices[] = {
-    { 0x1002u, 0x15e7u, kAmddgpuFamilyVega,  1u, 9u,  0u, "Barcelo" },
-    { 0x1002u, 0x1636u, kAmddgpuFamilyVega,  1u, 9u,  0u, "Renoir" },
-    { 0x1002u, 0x164Cu, kAmddgpuFamilyVega,  1u, 9u,  0u, "Cezanne" },
-    { 0x1002u, 0x1681u, kAmddgpuFamilyNavi2, 1u, 10u, 3u, "Rembrandt" },
-    { 0x1002u, 0x73DFu, kAmddgpuFamilyNavi2, 0u, 10u, 3u, "Navi 22" },
-    { 0x1002u, 0x744Cu, kAmddgpuFamilyNavi3, 0u, 11u, 0u, "Navi 31" },
-    { 0x1002u, 0x747Eu, kAmddgpuFamilyNavi3, 0u, 11u, 0u, "Navi 32" },
-    { 0x1002u, 0x7480u, kAmddgpuFamilyNavi3, 0u, 11u, 0u, "Navi 33" },
-};
+// Device lookup lives in AMDGPUDeviceTable.hpp (amdgpuFindDeviceEntry).
 
 static inline const char *amdgpuHwIdName(uint32_t hwId) {
     switch (hwId) {
-        case 1u:  return "MP1";
-        case 2u:  return "MP0";
-        case 8u:  return "GC";
-        case 11u: return "SDMA0";
-        case 12u: return "DCN";
+        case 1u:   return "MP1";
+        case 255u: return "MP0";
+        case 108u: return "NBIF";
+        case 11u:  return "GC";
+        case 42u:  return "SDMA0";
+        case 271u: return "DMU";
         default:  return "IP";
     }
 }

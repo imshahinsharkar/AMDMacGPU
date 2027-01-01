@@ -1,9 +1,0 @@
-prefix=/home/claude/upstream
-includedir=/home/claude/upstream/userspace/metal-bundle/include
-libdir=/home/claude/upstream/userspace/metal-bundle/target/x86_64-apple-darwin/release
-
-Name: libdrm
-Description: AMDMacGPU Darwin libdrm shim
-Version: 2.4.133
-Cflags: -I${includedir} -I${includedir}/libdrm -DLIBDRM_DARWIN_SHIM=1
-Libs: -L${libdir} -framework IOKit -framework CoreFoundation

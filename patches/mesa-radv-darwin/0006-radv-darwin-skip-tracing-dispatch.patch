@@ -1,0 +1,36 @@
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -815,28 +815,32 @@
+    b.tables[RADV_UTRACE_DISPATCH_TABLE] = &device->layer_dispatch.utrace;
+    b.tables[RADV_CTX_ROLL_DISPATCH_TABLE] = &device->layer_dispatch.ctx_roll;
+ 
+    bool gather_ctx_rolls = instance->vk.trace_mode & RADV_TRACE_MODE_CTX_ROLLS;
++#ifndef __APPLE__
+    if (radv_device_fault_detection_enabled(device) || gather_ctx_rolls)
+       add_entrypoints(&b, &annotate_device_entrypoints, RADV_ANNOTATE_DISPATCH_TABLE);
++#endif
+ 
+    init_app_workarounds_entrypoints(device, &b);
+ 
++#ifndef __APPLE__
+    if (instance->vk.trace_mode & RADV_TRACE_MODE_RGP)
+       add_entrypoints(&b, &sqtt_device_entrypoints, RADV_RGP_DISPATCH_TABLE);
+ 
+    if (radv_bvh_dumping_enabled(instance) && radv_enable_rt(pdev))
+       add_entrypoints(&b, &rra_device_entrypoints, RADV_RRA_DISPATCH_TABLE);
+ 
+ #ifndef _WIN32
+    if (instance->vk.trace_mode & VK_TRACE_MODE_RMV)
+       add_entrypoints(&b, &rmv_device_entrypoints, RADV_RMV_DISPATCH_TABLE);
+ #endif
+ 
+    if (device->utrace.context)
+       add_entrypoints(&b, &utrace_device_entrypoints, RADV_UTRACE_DISPATCH_TABLE);
+ 
+    if (gather_ctx_rolls)
+       add_entrypoints(&b, &ctx_roll_device_entrypoints, RADV_CTX_ROLL_DISPATCH_TABLE);
++#endif
+ 
+    add_entrypoints(&b, &radv_device_entrypoints, RADV_DISPATCH_TABLE_COUNT);
+    add_entrypoints(&b, &wsi_device_entrypoints, RADV_DISPATCH_TABLE_COUNT);

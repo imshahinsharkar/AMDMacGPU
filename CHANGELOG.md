@@ -1,5 +1,9 @@
 # Changelog
 
+## Mesa patch 0003: fail_fd hunk corrected
+- The hunk expected a bare `close(fd);`, but upstream has `if (fd != -1)` then an indented `close(fd);`. Rebuilt from upstream lines 2855-2875 and verified with `git apply --check`. Now closes via `os_drm_close` on Apple.
+- Patch 0004 (`radv_amdgpu_cs.c`, DRM_SYNCOBJ_* macros) is still unverified: its single context line is at line 24 and defines `DRM_SYNCOBJ_CREATE` as 0 as a placeholder.
+
 ## Builder applies the whole patch series
 - `build_radv_darwin.sh` applied only 0001 and 0002. It now applies every `patches/mesa-radv-darwin/*.patch` in order, and the structure check covers all of them. 0003 and 0004 have not yet been confirmed against `mesa-26.2.4`.
 - Patch 0005: `radv_amdgpu_cs.c` includes `<libsync.h>`, which is not on the include path. Changed to `"util/libsync.h"`; verified against the upstream lines.

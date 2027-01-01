@@ -28,13 +28,15 @@ diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physica
     } else {
        p->drmHasRender = false;
     }
-@@ -2540,4 +2552,8 @@
+@@ -2866,7 +2866,11 @@ fail_alloc:
+    vk_free(&instance->vk.alloc, pdev);
  fail_fd:
--   close(fd);
+    if (fd != -1)
 +#if defined(__APPLE__)
-+   os_drm_close(fd);
++      os_drm_close(fd);
 +#else
-+   close(fd);
+       close(fd);
 +#endif
-    return result;
- }
+    if (wsi_master_fd != -1)
+       close(wsi_master_fd);
+    if (wsi_syncobj_fd != -1)

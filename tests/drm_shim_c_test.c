@@ -14,6 +14,7 @@
 
 #include <xf86drm.h>
 #include <libdrm/amdgpu.h>
+#include "amdmacgpu_darwin.h"
 #include <libdrm/amdgpu_drm.h>
 
 static void verify_c_abi_sizes(void) {

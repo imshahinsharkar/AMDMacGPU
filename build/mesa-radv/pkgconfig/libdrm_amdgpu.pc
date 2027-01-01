@@ -1,6 +1,6 @@
-prefix=/home/claude/work/AMDMacGPU-main
-includedir=/home/claude/work/AMDMacGPU-main/userspace/metal-bundle/include
-libdir=/home/claude/work/AMDMacGPU-main/userspace/metal-bundle/target/x86_64-apple-darwin/release
+prefix=/home/claude/upstream
+includedir=/home/claude/upstream/userspace/metal-bundle/include
+libdir=/home/claude/upstream/userspace/metal-bundle/target/x86_64-apple-darwin/release
 
 Name: libdrm_amdgpu
 Description: AMDMacGPU Darwin libdrm_amdgpu shim

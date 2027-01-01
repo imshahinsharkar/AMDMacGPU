@@ -1893,6 +1893,249 @@ pub extern "C" fn amdgpu_cs_wait_fences(
 // Rust Unit Tests (ABI Layout + End-to-End Mock Winsys & xf86drm Flow)
 // ============================================================================
 
+// ---------------------------------------------------------------------------
+// libdrm / libdrm_amdgpu surface required by Mesa (declared by the real
+// xf86drm.h, xf86drmMode-independent, and libdrm/amdgpu.h).
+// Darwin has no DRM syncobjs and no device-node enumeration. These report that
+// explicitly (-ENOTSUP / -ENODEV / NULL) so Mesa takes its documented
+// "unsupported" paths instead of crashing on an unresolved symbol.
+// ---------------------------------------------------------------------------
+
+// errno values differ by platform (ENOSYS is 78 on macOS, 38 on Linux).
+const ENOTSUP_ERR: c_int = if cfg!(target_os = "macos") { 45 } else { 95 };
+
+// dev_t is a 32-bit int on Darwin and 64-bit on Linux glibc.
+#[cfg(target_os = "macos")]
+type DevT = i32;
+#[cfg(not(target_os = "macos"))]
+type DevT = u64;
+
+// libdrm's struct amdgpu_heap_info (three fields; distinct from the kernel struct).
+#[repr(C)]
+pub struct AmdgpuHeapInfoOut {
+    pub heap_size: u64,
+    pub heap_usage: u64,
+    pub max_allocation: u64,
+}
+
+#[no_mangle]
+pub extern "C" fn drmGetCap(_fd: c_int, _capability: u64, value: *mut u64) -> c_int {
+    if !value.is_null() {
+        unsafe { *value = 0 };
+    }
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjCreate(_fd: c_int, _flags: u32, _handle: *mut u32) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjDestroy(_fd: c_int, _handle: u32) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjHandleToFD(_fd: c_int, _handle: u32, _obj_fd: *mut c_int) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjFDToHandle(_fd: c_int, _obj_fd: c_int, _handle: *mut u32) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjImportSyncFile(_fd: c_int, _handle: u32, _sync_file_fd: c_int) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjExportSyncFile(_fd: c_int, _handle: u32, _sync_file_fd: *mut c_int) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjWait(
+    _fd: c_int,
+    _handles: *mut u32,
+    _num_handles: c_uint,
+    _timeout_nsec: i64,
+    _flags: c_uint,
+    _first_signaled: *mut u32,
+) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjReset(_fd: c_int, _handles: *const u32, _handle_count: u32) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjSignal(_fd: c_int, _handles: *const u32, _handle_count: u32) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjTimelineSignal(
+    _fd: c_int,
+    _handles: *const u32,
+    _points: *mut u64,
+    _handle_count: u32,
+) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjTimelineWait(
+    _fd: c_int,
+    _handles: *mut u32,
+    _points: *mut u64,
+    _num_handles: c_uint,
+    _timeout_nsec: i64,
+    _flags: c_uint,
+    _first_signaled: *mut u32,
+) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjQuery(_fd: c_int, _handles: *mut u32, _points: *mut u64, _handle_count: u32) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjQuery2(
+    _fd: c_int,
+    _handles: *mut u32,
+    _points: *mut u64,
+    _handle_count: u32,
+    _flags: u32,
+) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjTransfer(
+    _fd: c_int,
+    _dst_handle: u32,
+    _dst_point: u64,
+    _src_handle: u32,
+    _src_point: u64,
+    _flags: u32,
+) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn drmSyncobjEventfd(_fd: c_int, _handle: u32, _point: u64, _ev_fd: c_int, _flags: u32) -> c_int {
+    -ENOTSUP_ERR
+}
+
+// Device-node enumeration: Darwin exposes no DRM device nodes to this shim.
+#[no_mangle]
+pub extern "C" fn drmGetDevice2(_fd: c_int, _flags: u32, device: *mut *mut DrmDevice) -> c_int {
+    if !device.is_null() {
+        unsafe { *device = std::ptr::null_mut() };
+    }
+    -ENODEV
+}
+
+#[no_mangle]
+pub extern "C" fn drmGetDeviceFromDevId(_dev_id: DevT, _flags: u32, device: *mut *mut DrmDevice) -> c_int {
+    if !device.is_null() {
+        unsafe { *device = std::ptr::null_mut() };
+    }
+    -ENODEV
+}
+
+#[no_mangle]
+pub extern "C" fn drmFreeDevice(device: *mut *mut DrmDevice) {
+    if !device.is_null() {
+        unsafe { *device = std::ptr::null_mut() };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn drmDevicesEqual(a: *mut DrmDevice, b: *mut DrmDevice) -> c_int {
+    (!a.is_null() && a == b) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn drmGetFormatModifierName(_modifier: u64) -> *mut c_char {
+    std::ptr::null_mut()
+}
+
+// libdrm_amdgpu: the shim has no DRM fd for an IOKit-backed device.
+#[no_mangle]
+pub extern "C" fn amdgpu_device_get_fd(_dev: *mut AmdgpuDevice) -> c_int {
+    -1
+}
+
+// Reuses the same memory accounting as AMDGPU_INFO_MEMORY, so RADV's heap
+// selection sees the same numbers through either query.
+#[no_mangle]
+pub extern "C" fn amdgpu_query_heap_info(
+    dev: *mut AmdgpuDevice,
+    heap: u32,
+    flags: u32,
+    info: *mut AmdgpuHeapInfoOut,
+) -> c_int {
+    if dev.is_null() || info.is_null() {
+        return -EINVAL;
+    }
+    let dev = unsafe { &*dev };
+    let mut inner = match dev.inner.lock() {
+        Ok(guard) => guard,
+        Err(_) => return -EINVAL,
+    };
+    let stats = match inner.backend.get_mem_stats() {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let vram_total = u64::from(inner.gpu_info.vram_size_mb) * 1024 * 1024;
+    let cpu_vis_total = inner.gpu_info.bar0_size.min(vram_total);
+    let cpu_vis_usable = stats.vram_arena_size.min(cpu_vis_total);
+
+    let (heap_size, heap_usage, usable) = if heap == AMDGPU_GEM_DOMAIN_VRAM {
+        if u64::from(flags) & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED != 0 {
+            (cpu_vis_total, stats.vram_used_bytes.min(cpu_vis_usable), cpu_vis_usable)
+        } else {
+            (vram_total, stats.vram_used_bytes, stats.vram_arena_size)
+        }
+    } else if heap == AMDGPU_GEM_DOMAIN_GTT {
+        (stats.gart_aperture_size, stats.gart_used_bytes, stats.gart_aperture_size)
+    } else {
+        return -EINVAL;
+    };
+
+    let out = AmdgpuHeapInfoOut {
+        heap_size,
+        heap_usage,
+        max_allocation: MAX_SINGLE_BO_BYTES.min(usable),
+    };
+    unsafe { *info = out };
+    0
+}
+
+// Shared BO export/import needs a DRM fd and dma-buf; Darwin has neither.
+#[no_mangle]
+pub extern "C" fn amdgpu_bo_export(_bo: *mut AmdgpuBo, _ty: c_int, _shared_handle: *mut u32) -> c_int {
+    -ENOTSUP_ERR
+}
+
+#[no_mangle]
+pub extern "C" fn amdgpu_bo_import(
+    _dev: *mut AmdgpuDevice,
+    _ty: c_int,
+    _shared_handle: u32,
+    _output: *mut c_void,
+) -> c_int {
+    -ENOTSUP_ERR
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,11 +1,15 @@
 # Changelog
 
+## Builder applies the whole patch series
+- `build_radv_darwin.sh` applied only 0001 and 0002. It now applies every `patches/mesa-radv-darwin/*.patch` in order, and the structure check covers all of them. 0003 and 0004 have not yet been confirmed against `mesa-26.2.4`.
+- Patch 0005: `radv_amdgpu_cs.c` includes `<libsync.h>`, which is not on the include path. Changed to `"util/libsync.h"`; verified against the upstream lines.
+
 ## libdrm shim: real headers, single struct source
 - `xf86drm.h`, `xf86drmMode.h`, `libdrm/amdgpu.h` are the real libdrm 2.4.133 headers. The hand-written shim declarations (including the `static inline` syncobj stubs) are removed; they conflicted with the real `extern` prototypes.
 - `drm.h`, `drm_mode.h`, `libdrm/amdgpu_drm.h` forward to Mesa's `drm-uapi/` copies. `amdgpu_darwin_drm.h` is removed, so `drm_amdgpu_*` structs have a single definition (fixes the redefinition errors).
 - Darwin-only declarations (`drmDarwinOpenRenderNode`, `drmDarwinCloseRenderNode`, `AMDGPU_DARWIN_*`) are kept in a marked block at the end of `xf86drm.h`.
 - Verified on Linux: real headers + UAPI compile together with `-Werror`; the syncobj call shapes type-check against the real prototypes.
-- NOT yet done: the Rust shim must export 23 symbols these headers declare that it does not export (see README/CHANGELOG list). Until then the link step fails.
+- Rust shim now exports the 25 declared-but-missing symbols (`drmGetCap`, 15 `drmSyncobj*` incl. `Query`/`Eventfd`, device enumeration, `amdgpu_device_get_fd`, `amdgpu_query_heap_info`, `amdgpu_bo_export`/`import`). `ENOTSUP` and `dev_t` are platform-specific to match macOS errno and ABI. Verified: crate builds (Rust 1.75 on Linux) and a C program linked against the real headers gets the expected results. Unit tests need Rust 1.77+.
 
 ## libdrm shim: syncobj and capability stubs
 - `xf86drm.h` declares `drmGetCap`, `DRM_CAP_SYNCOBJ(_TIMELINE)` (0x13/0x14, verified against upstream `drm.h`), and the `drmSyncobj*` family with libdrm signatures. They are `static inline` and return `-ENOTSUP`, because Darwin has no DRM syncobj support. `drmGetCap` reports 0.

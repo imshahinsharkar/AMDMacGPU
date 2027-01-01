@@ -27,8 +27,8 @@ METAL_BUNDLE_DIR="${REPO_ROOT}/userspace/metal-bundle"
 PATCH_DIR="${REPO_ROOT}/patches/mesa-radv-darwin"
 CROSS_FILE="${REPO_ROOT}/tools/meson/${TARGET_ARCH}-apple-darwin.ini"
 
-PATCH_0001="${PATCH_DIR}/0001-meson-enable-radv-on-darwin.patch"
-PATCH_0002="${PATCH_DIR}/0002-radv-darwin-winsys-shim.patch"
+# Apply every patch in the series, in lexical order (0001, 0002, ...).
+# Previously only 0001 and 0002 were applied, silently skipping 0003 and 0004.
 
 echo "=== AMDMacGPU Milestone 5B: Mesa RADV Darwin Builder ==="
 echo "MESA_TAG    : ${MESA_TAG}"
@@ -105,7 +105,7 @@ Libs: -L\${libdir} -lamdmacgpu_metal_bridge
 EOF
 
 echo "[3/6] Verifying Mesa Darwin patches & cross-file..."
-for f in "${CROSS_FILE}" "${PATCH_0001}" "${PATCH_0002}"; do
+for f in "${CROSS_FILE}" "${PATCH_DIR}"/*.patch; do
   if [[ ! -s "${f}" ]]; then
     echo "MISSING or EMPTY: ${f}" >&2
     exit 1
@@ -114,7 +114,7 @@ for f in "${CROSS_FILE}" "${PATCH_0001}" "${PATCH_0002}"; do
 done
 # Structural check (no repo needed). git apply --stat is too lenient for this, so
 # count each hunk's body lines against its @@ header ourselves.
-for f in "${PATCH_0001}" "${PATCH_0002}"; do
+for f in "${PATCH_DIR}"/*.patch; do
   if ! python3 - "${f}" <<'PY'
 import re, sys
 lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
@@ -186,8 +186,9 @@ git clone --depth 1 --branch "${MESA_TAG}" "${MESA_REPO_URL}" "${MESA_DIR}"
 echo "[5/6] Applying AMDMacGPU Darwin patches..."
 git -C "${MESA_DIR}" config user.name "AMDMacGPU CI"
 git -C "${MESA_DIR}" config user.email "ci@amdmacgpu.local"
-apply_darwin_patch "${PATCH_0001}"
-apply_darwin_patch "${PATCH_0002}"
+for patch_file in "${PATCH_DIR}"/*.patch; do
+  apply_darwin_patch "${patch_file}" || exit 1
+done
 
 echo "[6/6] Configuring Mesa RADV with Meson..."
 export PKG_CONFIG_PATH="${PKGCONFIG_DIR}:${PKG_CONFIG_PATH:-}"

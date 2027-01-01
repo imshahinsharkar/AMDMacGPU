@@ -2287,3 +2287,62 @@ mod tests {
         assert_eq!(amdgpu_device_deinitialize(dev), 0);
     }
 }
+// ---------------------------------------------------------------------------
+// libdrm_amdgpu entry points referenced by libamd_common / radv_amdgpu_bo.c
+// that the shim did not previously export. Behavior is chosen from the call
+// sites in src/amd/common/ac_gpu_info.c and src/amd/vulkan/winsys/amdgpu:
+//   * query_sw_info(address32_hi) is fatal on failure, and Barcelo on bare
+//     metal reports 0, so it is implemented and returns 0.
+//   * query_sw_info(prt_wa_control_bit) only runs when
+//     has_smem_with_null_prt_bug is set, which is false for GFX9 (Barcelo),
+//     so it returns -ENOSYS.
+//   * get_marketing_name returns NULL; the caller substitutes "AMD Unknown".
+//   * va_range_query and create_bo_from_user_mem have no call sites that
+//     bring-up needs; they fail cleanly with -ENOSYS.
+// ---------------------------------------------------------------------------
+
+/// amdgpu_sw_info_address32_hi is enum value 0 in libdrm/amdgpu.h.
+const AMDGPU_SW_INFO_ADDRESS32_HI: c_int = 0;
+
+#[no_mangle]
+pub extern "C" fn amdgpu_query_sw_info(
+    _dev: *mut AmdgpuDevice,
+    info: c_int,
+    value: *mut c_void,
+) -> c_int {
+    if value.is_null() {
+        return -EINVAL;
+    }
+    if info == AMDGPU_SW_INFO_ADDRESS32_HI {
+        // Bare-metal KMS reports no high address window; RADV asserts that
+        // shader and ring VAs satisfy (va >> 32) == address32_hi.
+        unsafe { *(value as *mut u32) = 0 };
+        return 0;
+    }
+    -ENOSYS
+}
+
+#[no_mangle]
+pub extern "C" fn amdgpu_get_marketing_name(_dev: *mut AmdgpuDevice) -> *const c_char {
+    std::ptr::null()
+}
+
+#[no_mangle]
+pub extern "C" fn amdgpu_va_range_query(
+    _dev: *mut AmdgpuDevice,
+    _ty: c_int,
+    _start: *mut u64,
+    _end: *mut u64,
+) -> c_int {
+    -ENOSYS
+}
+
+#[no_mangle]
+pub extern "C" fn amdgpu_create_bo_from_user_mem(
+    _dev: *mut AmdgpuDevice,
+    _cpu: *mut c_void,
+    _size: u64,
+    _buf_handle: *mut *mut AmdgpuBo,
+) -> c_int {
+    -ENOSYS
+}

@@ -1,5 +1,8 @@
 # Changelog
 
+## Mesa patch 0003: duplicate fail_fd hunk removed
+- 0002 already changes `close(fd)` to `os_drm_close(fd)` in `fail_fd`. 0003's copy of that hunk expected the old text, so it failed once 0002 applied. Removed from 0003; 0003 keeps only the major/minor macro guard.
+
 ## Mesa patch 0003: fail_fd hunk corrected
 - The hunk expected a bare `close(fd);`, but upstream has `if (fd != -1)` then an indented `close(fd);`. Rebuilt from upstream lines 2855-2875 and verified with `git apply --check`. Now closes via `os_drm_close` on Apple.
 - Patch 0004 (`radv_amdgpu_cs.c`, DRM_SYNCOBJ_* macros) is still unverified: its single context line is at line 24 and defines `DRM_SYNCOBJ_CREATE` as 0 as a placeholder.

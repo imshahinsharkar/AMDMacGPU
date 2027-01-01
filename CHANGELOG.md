@@ -1,5 +1,11 @@
 # Changelog
 
+## addrlib overlay: addrExtDef.h (macOS only)
+- Mesa's `src/amd/addrlib/inc/addrtypes.h` includes `addrExtDef.h` when `__APPLE__` is defined and `HAVE_TSERVER` is not. That header is in neither the git tree nor the mesa-25.2.0 / mesa-26.2.4 release tarballs.
+- `tools/mesa-overlay/src/amd/addrlib/inc/addrExtDef.h` supplies only the integer typedefs that branch uses (BOOL_32, INT_8..64, UINT_8..64, NULL, TRUE, FALSE), with the same meanings as addrtypes.h's non-Apple branch. It defines no tiling constants.
+- The builder copies the overlay into the Mesa tree after applying patches.
+- Verified: addrtypes.h compiles with -Wall -Werror under -D__APPLE__ and without it, on Linux. Not yet verified with Apple clang; the Mac build is the real test.
+
 ## Mesa patch 0003: duplicate fail_fd hunk removed
 - 0002 already changes `close(fd)` to `os_drm_close(fd)` in `fail_fd`. 0003's copy of that hunk expected the old text, so it failed once 0002 applied. Removed from 0003; 0003 keeps only the major/minor macro guard.
 

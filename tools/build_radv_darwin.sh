@@ -190,6 +190,18 @@ for patch_file in "${PATCH_DIR}"/*.patch; do
   apply_darwin_patch "${patch_file}" || exit 1
 done
 
+# Overlay: addrlib's Apple-only header is shipped neither in Mesa's git tree nor
+# its release tarballs. tools/mesa-overlay/ supplies it (integer typedefs only).
+OVERLAY_DIR="${REPO_ROOT}/tools/mesa-overlay"
+if [[ -d "${OVERLAY_DIR}" ]]; then
+  while IFS= read -r -d '' overlay_file; do
+    rel="${overlay_file#${OVERLAY_DIR}/}"
+    mkdir -p "${MESA_DIR}/$(dirname "${rel}")"
+    cp "${overlay_file}" "${MESA_DIR}/${rel}"
+    echo "Overlay: ${rel}"
+  done < <(find "${OVERLAY_DIR}" -type f -print0)
+fi
+
 echo "[6/6] Configuring Mesa RADV with Meson..."
 export PKG_CONFIG_PATH="${PKGCONFIG_DIR}:${PKG_CONFIG_PATH:-}"
 CPPFLAGS="${CPPFLAGS:-} -DLIBDRM_DARWIN_SHIM=1" \

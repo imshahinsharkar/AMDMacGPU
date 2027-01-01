@@ -2,7 +2,7 @@
 
 ## addrlib overlay: addrExtDef.h (macOS only)
 - Mesa's `src/amd/addrlib/inc/addrtypes.h` includes `addrExtDef.h` when `__APPLE__` is defined and `HAVE_TSERVER` is not. That header is in neither the git tree nor the mesa-25.2.0 / mesa-26.2.4 release tarballs.
-- `tools/mesa-overlay/src/amd/addrlib/inc/addrExtDef.h` supplies only the integer typedefs that branch uses (BOOL_32, INT_8..64, UINT_8..64, NULL, TRUE, FALSE), with the same meanings as addrtypes.h's non-Apple branch. It defines no tiling constants.
+- `tools/mesa-overlay/src/amd/addrlib/inc/addrExtDef.h` supplies the types that the Apple branch takes from it: the fundamental typedefs VOID, FLOAT, DOUBLE, CHAR, INT, and the integer typedefs (BOOL_32, INT_8..64, UINT_8..64, NULL, TRUE, FALSE). Meanings match addrtypes.h's non-Apple branch. It defines no tiling constants. On macOS, addrtypes.h takes the fundamental typedefs from this header rather than its own fallbacks, so all of them are needed.
 - The builder copies the overlay into the Mesa tree after applying patches.
 - Verified: addrtypes.h compiles with -Wall -Werror under -D__APPLE__ and without it, on Linux. Not yet verified with Apple clang; the Mac build is the real test.
 

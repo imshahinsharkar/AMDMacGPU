@@ -6,9 +6,12 @@
  * mesa-25.2.0 / mesa-26.2.4 release tarballs ship it, so the macOS build has
  * no definition for the integer types addrtypes.h uses on that path.
  *
- * This header provides only those integer typedefs, with the same meanings as
- * addrtypes.h's own non-Apple branch. It defines no tiling constants or other
- * addrlib data. Installed by tools/build_radv_darwin.sh into the Mesa tree.
+ * On this path addrtypes.h takes every fundamental type from this header, not
+ * from its own fallbacks: VOID, FLOAT, CHAR, INT (and DOUBLE, used by
+ * addrinterface.h), plus the fixed-width integer macros. This header provides
+ * those with the same meanings as addrtypes.h's non-Apple branch. It defines no
+ * tiling constants or other addrlib data. Installed by tools/build_radv_darwin.sh
+ * into the Mesa tree.
  */
 #ifndef AMDMACGPU_ADDREXTDEF_H
 #define AMDMACGPU_ADDREXTDEF_H
@@ -16,6 +19,12 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+
+typedef void   VOID;
+typedef float  FLOAT;
+typedef double DOUBLE;
+typedef char   CHAR;
+typedef int    INT;
 
 #define BOOL_32 int
 #define INT_32  int

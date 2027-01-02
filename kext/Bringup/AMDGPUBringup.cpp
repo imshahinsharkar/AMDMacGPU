@@ -60,6 +60,29 @@ IOService *AMDGPUBringup::probe(IOService *provider, SInt32 *score) {
     return super::probe(provider, score);
 }
 
+IOReturn AMDGPUBringup::newUserClient(task_t owningTask, void *securityID,
+                                      UInt32 type, IOUserClient **handler) {
+    if (type != 0) return kIOReturnBadArgument;
+    if (!handler) return kIOReturnBadArgument;
+    auto *uc = OSTypeAlloc(AMDGPUBringupUserClient);
+    if (!uc) return kIOReturnNoMemory;
+    if (!uc->initWithTask(owningTask, securityID, type, nullptr)) {
+        uc->release();
+        return kIOReturnUnsupported;
+    }
+    if (!uc->attach(this)) {
+        uc->release();
+        return kIOReturnUnsupported;
+    }
+    if (!uc->start(this)) {
+        uc->detach(this);
+        uc->release();
+        return kIOReturnUnsupported;
+    }
+    *handler = uc;
+    return kIOReturnSuccess;
+}
+
 bool AMDGPUBringup::start(IOService *provider) {
     if (!super::start(provider)) return false;
 

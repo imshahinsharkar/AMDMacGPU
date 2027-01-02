@@ -38,8 +38,8 @@ static void verify_c_abi_sizes(void) {
     assert(sizeof(struct amdgpu_cs_fence) == 32);
     assert(offsetof(struct amdgpu_cs_fence, fence) == 24);
 
-    assert(sizeof(struct amdgpu_cs_request) == 80);
-    assert(offsetof(struct amdgpu_cs_request, seq_no) == 56);
+    assert(sizeof(struct amdgpu_cs_request) == 88);
+    assert(offsetof(struct amdgpu_cs_request, seq_no) == 64);
 
     assert(sizeof(drmPciBusInfo) == 6);
     assert(sizeof(drmPciDeviceInfo) == 10);

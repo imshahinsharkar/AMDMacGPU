@@ -41,6 +41,9 @@ struct AMDGpuKernelGartBuf {
 };
 
 class AMDGPUBringup : public IOService {
+public:
+    IOReturn newUserClient(task_t owningTask, void *securityID,
+                           UInt32 type, IOUserClient **handler) override;
     OSDeclareDefaultStructors(AMDGPUBringup)
 
 public:

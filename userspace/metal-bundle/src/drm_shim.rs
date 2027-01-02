@@ -298,11 +298,11 @@ pub struct AmdgpuCsRequest {
     pub ip_type: u32,
     pub ip_instance: u32,
     pub ring: u32,
-    pub number_of_ibs: u32,
-    pub ibs: *mut AmdgpuCsIbInfo,
     pub resources: *mut AmdgpuBoList,
     pub number_of_dependencies: u32,
     pub dependencies: *mut AmdgpuCsFence,
+    pub number_of_ibs: u32,
+    pub ibs: *mut AmdgpuCsIbInfo,
     pub seq_no: u64,
     pub fence_info: AmdgpuCsFenceInfo,
 }
@@ -2164,8 +2164,8 @@ mod tests {
         assert_eq!(size_of::<AmdgpuCsFence>(), 32);
         assert_eq!(offset_of!(AmdgpuCsFence, fence), 24);
 
-        assert_eq!(size_of::<AmdgpuCsRequest>(), 80);
-        assert_eq!(offset_of!(AmdgpuCsRequest, seq_no), 56);
+        assert_eq!(size_of::<AmdgpuCsRequest>(), 88);
+        assert_eq!(offset_of!(AmdgpuCsRequest, seq_no), 64);
 
         assert_eq!(size_of::<DrmPciBusInfo>(), 6);
         assert_eq!(size_of::<DrmPciDeviceInfo>(), 10);

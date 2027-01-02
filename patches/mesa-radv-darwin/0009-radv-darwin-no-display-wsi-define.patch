@@ -1,0 +1,12 @@
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -55,7 +55,7 @@
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_WAYLAND_KHR'
+ endif
+-if system_has_kms_drm and not with_platform_android
++if system_has_kms_drm and not with_platform_android and host_machine.system() != 'darwin'
+   vulkan_wsi_deps += [dep_libdrm, dep_display_info]
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
+ endif
+ if with_xlib_lease
